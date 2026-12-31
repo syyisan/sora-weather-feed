@@ -35,6 +35,7 @@
 - `c` 雲の量(%)、`p` 降水の強さ(mm/時)、`tc` 気温(℃)
 - `ws` `wd` 地上10mの風の速さ(m/s)と向き、`ls` `ld` 上空約1.5km、`hs` `hd` 上空約7km
 - **風向は「吹いてくる方角」**(0=北、90=東)。物が流れる向きはその反対です
+- `kp`(無い事があります): 地磁気の Kp 指数。`t0` 最初の枠の時刻、`step` 3時間、`k` 24個(1日前から2日先。-1 は値なし)。[NOAA SWPC](https://www.swpc.noaa.gov/) の実測と予報(公有)。オーロラの見え方に使います
 - `f0` 予報の最初の時刻。`fw`(天候) `fc`(気温)は `f0` から1時間おきに16個
 - 上空の風は無い事があります。項目は今後も足す事があるので、**知らない項目は無視**してください。意味が変わる時だけ `v` を上げます
 
@@ -55,6 +56,6 @@ A sample that publishes the weather and winds of about 160 places as two small J
 
 **Terms:** data comes from the free [Open-Meteo](https://open-meteo.com/) API: **non-commercial use only**, attribution required (CC BY 4.0). Show `Weather data by Open-Meteo.com` next to the data and say it is converted to 9 weather types. One place costs 1.5 API calls (about 5,800 per day for 160 places; limit 10,000). Limits are per IP, and GitHub runners share IPs; if a request is refused, the previous file stays. Scheduled runs can be late or dropped, and stop after 60 days without repository activity (press **Enable workflow**).
 
-**Values:** times are Unix seconds (UTC). `w`: 0 unknown, 1 sunny, 2 partly cloudy, 3 cloudy, 4 fog, 5 light rain, 6 heavy rain, 7 thunderstorm, 8 sleet, 9 snow. `c` cloud %, `p` mm/h, `tc` °C. Wind in m/s: `ws`/`wd` 10 m, `ls`/`ld` ~1.5 km, `hs`/`hd` ~7 km (upper winds may be missing). **Wind direction is where the wind comes from** (0 = north, 90 = east). `fw`/`fc`: 16 hourly forecasts starting at `f0`. Ignore unknown keys; `v` changes only on breaking changes.
+**Values:** times are Unix seconds (UTC). `w`: 0 unknown, 1 sunny, 2 partly cloudy, 3 cloudy, 4 fog, 5 light rain, 6 heavy rain, 7 thunderstorm, 8 sleet, 9 snow. `c` cloud %, `p` mm/h, `tc` °C. Wind in m/s: `ws`/`wd` 10 m, `ls`/`ld` ~1.5 km, `hs`/`hd` ~7 km (upper winds may be missing). **Wind direction is where the wind comes from** (0 = north, 90 = east). `kp` (optional): geomagnetic Kp index from NOAA SWPC (public domain), `t0`, `step` 3 h, `k` 24 values from 1 day back to 2 days ahead (-1 = none). `fw`/`fc`: 16 hourly forecasts starting at `f0`. Ignore unknown keys; `v` changes only on breaking changes.
 
 **wind.json:** every reader gets the same cloud position, and values up to about 3 hours ahead never change between files, so clouds do not jump. The accumulation continues from the published file or the `wind-state` branch (rewritten by the workflow; **do not delete it**). If neither can be read, it is not rebuilt from zero; use **Run workflow → reset_wind** only if it is broken for good. Cloud speed per wind speed is chosen by the reader; see `tools/reader.py`.

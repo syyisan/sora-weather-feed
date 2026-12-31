@@ -3,6 +3,7 @@
 import functools
 import http.server
 import io
+import datetime
 import json
 import os
 import sys
@@ -516,6 +517,32 @@ class ReaderTest(unittest.TestCase):
 
     def test_unknown_version(self):
         self.assertIsNone(self.at(35.69, 139.69, feed=dict(self.feed, v=2)))
+
+
+class KpTest(unittest.TestCase):
+    @staticmethod
+    def rows(now, value=3.33):
+        first = now // bf.KP_STEP * bf.KP_STEP
+        return json.dumps([
+            {"time_tag": datetime.datetime.fromtimestamp(first + n * bf.KP_STEP, datetime.timezone.utc)
+                                 .strftime("%Y-%m-%dT%H:%M:%S"), "kp": value}
+            for n in range(-20, 20)]).encode()
+
+    def test_published(self):
+        out = build(kp_get=lambda url, limit: self.rows(NOW))
+        kp = feed_of(out)["kp"]
+        self.assertEqual(len(kp["k"]), bf.KP_SLOTS)
+        self.assertEqual(kp["t0"], NOW // bf.KP_STEP * bf.KP_STEP - bf.KP_PAST * bf.KP_STEP)
+        self.assertEqual(kp["k"][bf.KP_PAST], 3.33)
+
+    def test_failure_keeps_weather_and_previous_kp(self):
+        def down(url, limit):
+            raise OSError("down")
+        self.assertNotIn("kp", feed_of(build(kp_get=down)))
+        before = raw_of(build(kp_get=lambda url, limit: self.rows(NOW)))
+        out = build(previous=before, kp_get=down)
+        self.assertEqual(out.status, "publish")
+        self.assertIn("kp", feed_of(out))
 
 
 if __name__ == "__main__":

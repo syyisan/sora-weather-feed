@@ -57,6 +57,10 @@ MAX_RESPONSE_BYTES = 8_000_000
 MAX_PREVIOUS_BYTES = 1_000_000
 RETRY_WAITS = (5, 20)
 MINUTE_LIMIT_WAIT = 65
+# 地磁気の Kp 指数(実測と3日先までの予報)。NOAA SWPC の物は米国政府の公有。
+KP_URL = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json"
+KP_STEP = 3 * 3600
+KP_PAST, KP_SLOTS = 8, 24    # 今の1日前から2日先まで
 
 _ID_PATTERN = re.compile(r"[a-z0-9_]{1,32}")
 
@@ -280,6 +284,44 @@ def parse_each(places, items, parse, log):
     return result
 
 
+# ---- 地磁気(オーロラの見え方に使う) ----
+
+def parse_kp(raw, now):
+    """SWPC の一覧を、3時間おきの短い並びにする。無い枠は -1。"""
+    values = {}
+    for row in json.loads(raw):
+        t = datetime.datetime.strptime(row["time_tag"], "%Y-%m-%dT%H:%M:%S")
+        t = int(t.replace(tzinfo=datetime.timezone.utc).timestamp())
+        values[t] = _number(row["kp"], 0, 9, "kp")
+    first = int(now) // KP_STEP * KP_STEP - KP_PAST * KP_STEP
+    k = [values.get(first + n * KP_STEP) for n in range(KP_SLOTS)]
+    if all(v is None for v in k):
+        raise Invalid("今の Kp がありません")
+    return {"t0": first, "step": KP_STEP, "k": [-1 if v is None else _short(v, 2) for v in k]}
+
+
+def check_kp(kp):
+    if not isinstance(kp, dict) or not isinstance(kp.get("k"), list) or not 0 < len(kp["k"]) <= 64:
+        raise Invalid("kp の形が違います")
+    _integer(kp.get("t0"), 0, 1 << 40, "kp t0")
+    _integer(kp.get("step"), KP_STEP, KP_STEP, "kp step")
+    for v in kp["k"]:
+        _number(v, -1, 9, "kp 値")
+
+
+def fetch_kp(kp_get, previous, now, log):
+    """今回の Kp。取れなければ前の配信の物を、今をまだ含んでいる間だけ使う。"""
+    if kp_get is not None:
+        try:
+            return parse_kp(kp_get(KP_URL, MAX_PREVIOUS_BYTES), now)
+        except Exception as e:  # 天気は Kp が無くても配る。
+            log("Kp を取れません: %s: %s" % (type(e).__name__, e))
+    old = previous.get("kp") if previous else None
+    if old and old["t0"] <= now < old["t0"] + old["step"] * len(old["k"]):
+        return old
+    return None
+
+
 # ---- 配信の組み立て ----
 
 def check_entry(e):
@@ -326,7 +368,14 @@ def parse_previous(raw, log=print):
                 entries[e["id"]] = e
             except Invalid as err:
                 log("前の配信の地点を捨てます: %s" % err)
-        return {"made": made, "places": entries}
+        result = {"made": made, "places": entries}
+        if "kp" in feed:
+            try:
+                check_kp(feed["kp"])
+                result["kp"] = feed["kp"]
+            except Invalid as err:
+                log("前の配信の Kp を捨てます: %s" % err)
+        return result
     except Exception as e:
         log("前の配信は使えません: %s" % e)
         return None
@@ -349,8 +398,8 @@ def merge(places, fresh, previous, now):
     return entries, carried, missing
 
 
-def make_feed(entries, now):
-    return {
+def make_feed(entries, now, kp=None):
+    feed = {
         "v": FORMAT_VERSION,
         "made": int(now),
         "src": SOURCE_TEXT,
@@ -359,12 +408,17 @@ def make_feed(entries, now):
         "maxAge": MAX_AGE_SEC,
         "places": entries,
     }
+    if kp:
+        feed["kp"] = kp
+    return feed
 
 
 def encode_feed(feed):
     """書き出す前に全部確かめて、バイト列にする。"""
     for e in feed["places"]:
         check_entry(e)
+    if "kp" in feed:
+        check_kp(feed["kp"])
     raw = json.dumps(feed, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
     if len(raw) > MAX_FEED_BYTES:
         raise Invalid("配信が大きすぎます: %d バイト" % len(raw))
@@ -414,7 +468,8 @@ def build_wind(out, places, items, state_source, published_source, now, reset, l
 
 
 def build(places, weather=ABSENT, wind_published=ABSENT, wind_state=ABSENT, now_fn=time.time,
-          get=http_get, sleep=time.sleep, min_age=0, force=False, reset_wind=False, log=print):
+          get=http_get, sleep=time.sleep, min_age=0, force=False, reset_wind=False, log=print,
+          kp_get=None):
     """weather, wind_published, wind_state は前の物の (status, raw)。"""
     status, weather_raw = weather
     previous = parse_previous(weather_raw, log) if status == "found" else None
@@ -433,7 +488,7 @@ def build(places, weather=ABSENT, wind_published=ABSENT, wind_state=ABSENT, now_
     out.fresh = len(fresh)
     new_weather = None
     if fresh and len(entries) >= len(places) * MIN_USABLE_RATIO:
-        new_weather = encode_feed(make_feed(entries, now))
+        new_weather = encode_feed(make_feed(entries, now, fetch_kp(kp_get, previous, now, log)))
     else:
         log("配れる地点が足りません(今回 %d、引き継ぎ %d、欠け %d)。前の天気を残します"
             % (out.fresh, out.carried, out.missing))
@@ -475,6 +530,7 @@ INDEX_HTML = """<!doctype html>
 <p><a href="https://open-meteo.com/">Weather data by Open-Meteo.com</a>
 (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>).
 Modified: converted to 9 weather types; winds accumulated for cloud motion.</p>
+<p>Geomagnetic Kp: NOAA Space Weather Prediction Center (public domain).</p>
 """
 
 
@@ -531,7 +587,7 @@ def main(argv=None):
         weather=read_source(base + "/weather.json" if base else ""),
         wind_published=read_source(base + "/wind.json" if base else ""),
         wind_state=state.load(args.state_remote) if args.state_remote else ABSENT,
-        min_age=args.min_age, force=args.force, reset_wind=args.reset_wind)
+        min_age=args.min_age, force=args.force, reset_wind=args.reset_wind, kp_get=http_get)
 
     set_output("publish", "true" if out.status == "publish" else "false")
     set_output("alert", "true" if out.alert else "false")
