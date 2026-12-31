@@ -20,5 +20,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-The weather data itself is not covered by this license: see
-https://open-meteo.com/en/licence (CC BY 4.0).
+The data is not covered by this license. Weather: MET Norway
+(https://api.met.no/doc/License, CC BY 4.0). Upper winds: NOAA GFS (public
+domain). Files in tests/mihon/ are samples of those data, unmodified except
+that the GRIB2 file and its index are a cut-out of the full files.

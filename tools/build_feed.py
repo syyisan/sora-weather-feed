@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open-Meteo から各地点の天気と風を取り、配信用の weather.json と wind.json を作る。
+"""各地点の天気(MET Norway)と上空の風(NOAA GFS)を取り、配信用の weather.json と wind.json を作る。
 
 標準ライブラリだけで動く。取れなかった地点は前に配った値を残し、
 配れる物が足りない時は何も書かない(前の配信がそのまま残る)。
@@ -8,7 +8,6 @@
 
 import argparse
 import datetime
-import http.client
 import json
 import math
 import os
@@ -16,57 +15,39 @@ import re
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
+
+import gfs
+import metno
 
 import convert
 import state
 import wind
-from common import (Invalid, MAX_DISTANCE_KM, SOURCE_TEXT, SOURCE_URL, integer as _integer,
+from common import (Invalid, MAX_DISTANCE_KM, SOURCE_TEXT, SOURCE_URL, USER_AGENT, integer as _integer,
                     number as _number, round_half_up as _round_half_up, short as _short)
 
 FORMAT_VERSION = 1
-API_URL = "https://api.open-meteo.com/v1/forecast"
-USER_AGENT = "sora-weather-feed/1"
-
-# Open-Meteo は地点ごとに max(1, 変数の数/10) 回と数える。ここは 15 変数なので 1.5 回。
-# 雨の量は precipitation(雨+雪の水の量)から雪の分を引いて出し、変数を節約する。
-# 850hPa は上空およそ1.5km(低い雲)、400hPa はおよそ7km(高い雲)の風。
-# 上空の風は毎時の値だけを取り、「今」は一番近い時刻の値を使う。
-CURRENT_VARS = ("temperature_2m", "weather_code", "cloud_cover", "precipitation", "snowfall",
-                "wind_speed_10m", "wind_direction_10m")
-WEATHER_HOURLY_VARS = ("weather_code", "temperature_2m", "precipitation", "snowfall")
-HOURLY_VARS = WEATHER_HOURLY_VARS + tuple(
-    "wind_%s_%s" % (kind, level) for _, level in wind.LAYERS for kind in ("speed", "direction"))
-
 # これより高い土地は 850hPa の面が地面の下か、すぐ上になるので、weather.json では低い雲の風を省く。
 LOW_WIND_MAX_ELEVATION_M = 1200
 # 上空の風。項目の名前(速さ, 向き)と、元の変数の高さ。どちらも無くてよい項目。
 UPPER_WINDS = (("ls", "ld", "850hPa"), ("hs", "hd", "400hPa"))
 MAX_WIND_MS = wind.MAX_SPEED
 
-CHUNK_SIZE = 50
+NOW_STEP_SEC = 900           # 「今」の値の時刻の刻み。前後の1時間の値から寄せる。
+MAX_PLACE_ERROR_KM = 10      # 応答の座標は、聞いた座標とほぼ同じになる
 FORECAST_SLOTS = 16          # 1時間ごと。読む側が 3時間おきに 4つ選ぶ。
-REQUEST_HOURS = max(FORECAST_SLOTS + 2, wind.FORECAST_HOURS)
 MAX_AGE_SEC = 6 * 3600       # これより古い地点の値は使わない。
 ALERT_AGE_SEC = 3 * 3600     # 全部失敗した時、前の配信がこれより古ければ異常終了する。
 UPSTREAM_MAX_SKEW_SEC = 3 * 3600
 MIN_USABLE_RATIO = 0.6       # 使える地点がこの割合より少なければ配らない。
 MAX_FEED_BYTES = 100_000
-MAX_RESPONSE_BYTES = 8_000_000
 MAX_PREVIOUS_BYTES = 1_000_000
-RETRY_WAITS = (5, 20)
-MINUTE_LIMIT_WAIT = 65
 # 地磁気の Kp 指数(実測と3日先までの予報)。NOAA SWPC の物は米国政府の公有。
 KP_URL = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json"
 KP_STEP = 3 * 3600
 KP_PAST, KP_SLOTS = 8, 24    # 今の1日前から2日先まで
 
 _ID_PATTERN = re.compile(r"[a-z0-9_]{1,32}")
-
-
-class QuotaExhausted(RuntimeError):
-    """1時間・1日の上限に達した。今回はこれ以上問い合わせない。"""
 
 
 # ---- 地点の一覧 ----
@@ -91,116 +72,73 @@ def load_places(path):
 
 # ---- 値の確かめ ----
 
-def _weather(code, precipitation, snowfall_cm, per_hour, label):
-    code = _integer(code, 0, 99, label + " weather_code")
-    total = _number(precipitation, 0, 1000, label + " precipitation")
-    snowfall_cm = _number(snowfall_cm, 0, 1000, label + " snowfall")
-    solid = snowfall_cm * convert.SNOW_CM_TO_WATER_MM
-    liquid = total - solid
-    if liquid < 0.099:  # 量は 0.1mm 刻み。引き算の丸めの残りは雨と数えない。
-        liquid = 0.0
-    weather = convert.classify(code, liquid * per_hour, solid * per_hour)
-    return weather, max(total, solid) * per_hour
-
-
-def _wind(cur, speed_key, dir_key, label, max_speed=150):
-    speed = _number(cur.get(speed_key), 0, max_speed, label + " " + speed_key)
-    direction = _number(cur.get(dir_key), 0, 360, label + " " + dir_key)
-    return _short(speed), _round_half_up(direction) % 360
-
-
-def check_item(data, place):
-    """応答の1件が、この地点の物か確かめる。"""
+def check_item(record, place):
+    """記録の1件が、この地点の物か確かめる。"""
     label = place["id"]
-    if not isinstance(data, dict):
+    if not isinstance(record, dict):
         raise Invalid(label + ": 応答の形が違います")
-    # 返る座標は計算の格子の点。大きくずれていたら並びの取り違えと見る。
-    lat = _number(data.get("latitude"), -90, 90, label + " latitude")
-    lon = _number(data.get("longitude"), -180, 180, label + " longitude")
-    if distance_km(lat, lon, place["lat"], place["lon"]) > 100:
+    lat = _number(record.get("lat"), -90, 90, label + " lat")
+    lon = _number(record.get("lon"), -180, 180, label + " lon")
+    if distance_km(lat, lon, place["lat"], place["lon"]) > MAX_PLACE_ERROR_KM:
         raise Invalid(label + ": 別の場所の応答です")
 
 
-def parse_location(data, place, now):
-    """Open-Meteo の1地点の応答を、天気の配信の1地点にする。使えなければ Invalid。"""
+def parse_location(record, place, now, upper=None):
+    """MET の1地点の記録(metno.extract)を、天気の配信の1地点にする。使えなければ Invalid。"""
     label = place["id"]
-    check_item(data, place)
-    cur = data.get("current")
-    hourly = data.get("hourly")
-    if not isinstance(cur, dict) or not isinstance(hourly, dict):
-        raise Invalid(label + ": current か hourly がありません")
-
-    t = _integer(cur.get("time"), 0, 1 << 40, label + " time")
-    if abs(now - t) > UPSTREAM_MAX_SKEW_SEC:
-        raise Invalid(label + ": 元の時刻がずれています")
-    interval = _integer(cur.get("interval"), 60, 3600, label + " interval")
-    weather, intensity = _weather(cur.get("weather_code"), cur.get("precipitation"),
-                                  cur.get("snowfall"), 3600 / interval, label)
+    check_item(record, place)
+    hours = record["hours"]
+    t = int(now) - int(now) % NOW_STEP_SEC
+    i = next((i for i, h in enumerate(hours) if h[metno.T] <= t < h[metno.T] + 3600), None)
+    if i is None or i + FORECAST_SLOTS >= len(hours):
+        raise Invalid(label + ": 予報が今の時刻から足りません(古いデータ)")
+    here, after = hours[i], hours[i + 1]
+    weather = convert.classify(here[metno.SYMBOL], here[metno.PRECIP])
     if weather == convert.UNKNOWN:
-        raise Invalid(label + ": 知らない天気コードです")
+        raise Invalid(label + ": 知らない天気の記号です: %r" % (here[metno.SYMBOL],))
 
-    times = hourly.get("time")
-    columns = [hourly.get(name) for name in WEATHER_HOURLY_VARS]
-    if not isinstance(times, list) or any(not isinstance(c, list) or len(c) != len(times) for c in columns):
-        raise Invalid(label + ": hourly の長さが合いません")
-    start = next((i for i, x in enumerate(times) if isinstance(x, int) and x > t), None)
-    if start is None or start + FORECAST_SLOTS > len(times):
-        raise Invalid(label + ": 予報が足りません")
-    first = _integer(times[start], t + 1, t + 3600, label + " 予報の始まり")
     codes, temps = [], []
-    w_code, w_temp, w_precip, w_snow = columns
-    for n in range(FORECAST_SLOTS):
-        i = start + n
-        if times[i] != first + n * 3600:
+    for n, row in enumerate(hours[i + 1:i + 1 + FORECAST_SLOTS], 1):
+        if row[metno.T] != here[metno.T] + n * 3600:
             raise Invalid(label + ": 予報の時刻が1時間おきではありません")
-        code, _ = _weather(w_code[i], w_precip[i], w_snow[i], 1, label)
-        codes.append(code)
-        temps.append(_round_half_up(_number(w_temp[i], -100, 70, label + " 予報の気温")))
+        codes.append(convert.classify(row[metno.SYMBOL], row[metno.PRECIP]))
+        temps.append(_round_half_up(_number(row[metno.TEMP], -100, 70, label + " 予報の気温")))
 
-    wind_speed, wind_dir = _wind(cur, "wind_speed_10m", "wind_direction_10m", label)
+    f = (t - here[metno.T]) / 3600
+
+    def between(column):
+        return here[column] + (after[column] - here[column]) * f
+
+    turn = (after[metno.FROM] - here[metno.FROM] + 180) % 360 - 180  # 近い方へ回す
     entry = {
         "id": place["id"],
         "la": _short(place["lat"], 2),
         "lo": _short(place["lon"], 2),
         "t": t,
         "w": weather,
-        "c": _round_half_up(_number(cur.get("cloud_cover"), 0, 100, label + " cloud_cover")),
-        "p": _short(intensity),
-        "tc": _short(_number(cur.get("temperature_2m"), -100, 70, label + " temperature_2m")),
-        "ws": wind_speed,
-        "wd": wind_dir,
-        "f0": first,
+        "c": _round_half_up(between(metno.CLOUD)),
+        "p": _short(here[metno.PRECIP]),
+        "tc": _short(between(metno.TEMP)),
+        "ws": _short(between(metno.SPEED)),
+        "wd": _round_half_up(here[metno.FROM] + turn * f) % 360,
+        "f0": after[metno.T],
         "fw": codes,
         "fc": temps,
     }
-    elevation = data.get("elevation")
-    hour = _round_half_up((t - times[0]) / 3600) if isinstance(times[0], int) else -1
-    for speed_key, dir_key, level in UPPER_WINDS:
-        if level == "850hPa" and not (isinstance(elevation, (int, float)) and elevation <= LOW_WIND_MAX_ELEVATION_M):
-            continue
-        try:  # 上空の風が欠けても、地点は捨てない。
-            keys = ("wind_speed_" + level, "wind_direction_" + level)
-            values = {k: hourly[k][hour] for k in keys} if hour >= 0 else {}
-            entry[speed_key], entry[dir_key] = _wind(values, keys[0], keys[1], label, MAX_WIND_MS)
-        except (Invalid, LookupError, TypeError):
-            pass
+    uv = upper.at(label, t) if upper else None
+    if uv:  # 上空の風が無くても、地点は捨てない(読む側は地上の風で代える)
+        elevation = record.get("alt")
+        for n, (speed_key, dir_key, level) in enumerate(UPPER_WINDS):
+            if level == "850hPa" and not (elevation is not None and elevation <= LOW_WIND_MAX_ELEVATION_M):
+                continue
+            speed, direction = wind.from_uv(uv[2 * n], uv[2 * n + 1])
+            if speed <= MAX_WIND_MS:
+                entry[speed_key], entry[dir_key] = _short(speed), _round_half_up(direction) % 360
+    check_entry(entry)
     return entry
 
 
-# ---- 取得 ----
-
-def request_url(places):
-    query = {
-        "latitude": ",".join("%.2f" % p["lat"] for p in places),
-        "longitude": ",".join("%.2f" % p["lon"] for p in places),
-        "current": ",".join(CURRENT_VARS),
-        "hourly": ",".join(HOURLY_VARS),
-        "forecast_hours": str(REQUEST_HOURS),
-        "timeformat": "unixtime",
-        "wind_speed_unit": "ms",
-    }
-    return API_URL + "?" + urllib.parse.urlencode(query, safe=",")
-
+# ---- 取得(天気は metno.py、上空の風は gfs.py。ここは前の配信と NOAA SWPC) ----
 
 def http_get(url, limit):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -209,65 +147,6 @@ def http_get(url, limit):
     if len(body) > limit:
         raise Invalid("応答が大きすぎます")
     return body
-
-
-def fetch_chunk(places, get=http_get, sleep=time.sleep):
-    """まとめて取り、地点と同じ順の一覧を返す。だめなら例外。"""
-    url = request_url(places)
-    waits = list(RETRY_WAITS)
-    waited_for_minute = False
-    while True:
-        try:
-            data = json.loads(get(url, MAX_RESPONSE_BYTES))
-            if isinstance(data, dict) and len(places) == 1:
-                data = [data]
-            if not isinstance(data, list) or len(data) != len(places):
-                raise Invalid("応答の地点の数が合いません")
-            return data
-        except urllib.error.HTTPError as e:
-            reason = _error_reason(e) if e.code == 429 else ""
-            e.close()
-            if e.code == 429:
-                if "Hourly" in reason or "Daily" in reason or "Monthly" in reason:
-                    raise QuotaExhausted(reason) from e
-                if waited_for_minute:
-                    raise
-                waited_for_minute = True
-                sleep(MINUTE_LIMIT_WAIT)
-                continue
-            if e.code < 500 or not waits:
-                raise
-        except (OSError, ValueError, http.client.HTTPException):
-            # 通信の失敗、途中で切れた JSON、数の違い。
-            if not waits:
-                raise
-        sleep(waits.pop(0))
-
-
-def _error_reason(error):
-    try:
-        return str(json.loads(error.read(2000)).get("reason", ""))
-    except Exception:
-        return ""
-
-
-def fetch_all(places, get=http_get, sleep=time.sleep, log=print):
-    """id → 応答の1件。取れなかったまとまりの地点は入らない。"""
-    result = {}
-    for start in range(0, len(places), CHUNK_SIZE):
-        chunk = places[start:start + CHUNK_SIZE]
-        label = "%d-%d番目" % (start + 1, start + len(chunk))
-        try:
-            data = fetch_chunk(chunk, get, sleep)
-        except QuotaExhausted as e:
-            log("上限に達したので中止: %s" % e)
-            break
-        except Exception as e:  # このまとまりだけあきらめて、次へ進む。
-            log("%s の取得に失敗: %s" % (label, type(e).__name__))
-            continue
-        for place, item in zip(chunk, data):
-            result[place["id"]] = item
-    return result
 
 
 def parse_each(places, items, parse, log):
@@ -436,10 +315,15 @@ class Outcome:
         self.wind = "none"         # "first" / "new" / "kept" / "broken" / "none"
         self.wind_places = 0
         self.alert = False         # 配れても、持ち主に知らせる(実行を赤くする)
+        self.note = ""             # 記録に残す、取得の内訳
 
 
-def build_wind(out, places, items, state_source, published_source, now, reset, log):
-    """wind.json の中身を返す(無ければ None)。out.wind に何をしたかを書く。"""
+def build_wind(out, places, records, upper, cache, state_source, published_source, now, reset, log):
+    """wind.json の中身を返す(無ければ None)。out.wind に何をしたかを書く。
+
+    上空の風は GFS。取れない時は、前の配信の予報がまだ先まで届くなら前の物のまま、
+    届かなくなったら(前の配信が無い時も)地上の風からの近似で続ける。
+    """
     if reset:
         kind, previous, previous_raw = "first", None, None
     else:
@@ -449,8 +333,32 @@ def build_wind(out, places, items, state_source, published_source, now, reset, l
         out.wind, out.alert = "broken", True
         return None
 
-    fresh = parse_each(places, items, lambda item, place: wind.series(item), log)
     keep = "kept" if previous else "none"
+    fresh, approximate, until = {}, False, None
+    if upper:
+        for p in places:
+            try:
+                fresh[p["id"]] = wind.series(upper.points(p["id"]))
+            except Invalid as e:
+                log("%s の風を飛ばします: %s" % (p["id"], e))
+        until = upper.until
+    else:
+        if previous:  # 前の配信の点のうち、GFS から作った最後の時刻
+            count = len(next(iter(previous["places"].values()))["l"]["s"])
+            until = cache.get("windUntil", previous["t0"] + (count - 1) * wind.STEP_SEC)
+        if not previous or until < now + gfs.MIN_AHEAD_SEC:
+            approximate = True
+            log("GFS が使えないので、地上の風からの近似で続けます")
+            for p in places:
+                if p["id"] not in records:
+                    continue
+                old = previous["places"].get(p["id"]) if previous else None
+                try:
+                    fresh[p["id"]] = wind.surface_series(
+                        records[p["id"]]["hours"], p["lat"], old,
+                        previous["t0"] if previous else 0, until or 0)
+                except Exception as e:
+                    log("%s の風を飛ばします: %s" % (p["id"], e))
     if not fresh or (previous is None and len(fresh) < len(places) * wind.MIN_FIRST_RATIO):
         out.wind = keep
         out.wind_places = len(previous["places"]) if previous else 0
@@ -462,15 +370,21 @@ def build_wind(out, places, items, state_source, published_source, now, reset, l
         log("風の配信を作れません: %s: %s" % (type(e).__name__, e))
         out.wind, out.alert = "broken", True
         return previous_raw
-    out.wind = "new" if previous else "first"
+    if approximate:
+        out.wind, out.alert = "approx", True
+        cache["windUntil"] = until or 0
+    else:
+        out.wind = "new" if previous else "first"
+        cache["windUntil"] = until
     out.wind_places = len(doc["places"])
     return raw
 
 
 def build(places, weather=ABSENT, wind_published=ABSENT, wind_state=ABSENT, now_fn=time.time,
-          get=http_get, sleep=time.sleep, min_age=0, force=False, reset_wind=False, log=print,
+          get=metno.http_get, sleep=time.sleep, min_age=0, force=False, reset_wind=False, log=print,
+          gfs_get=gfs.http_get, cache=None, jitter=0,
           kp_get=None):
-    """weather, wind_published, wind_state は前の物の (status, raw)。"""
+    """weather, wind_published, wind_state は前の物の (status, raw)。cache は取得の置き場(書き換える)。"""
     status, weather_raw = weather
     previous = parse_previous(weather_raw, log) if status == "found" else None
     age = now_fn() - previous["made"] if previous else None
@@ -480,10 +394,16 @@ def build(places, weather=ABSENT, wind_published=ABSENT, wind_state=ABSENT, now_
     recent = age is not None and age < ALERT_AGE_SEC
 
     out = Outcome("skip")
-    items = fetch_all(places, get, sleep, log)
+    cache = {} if cache is None else cache
+    records, met = metno.fetch_all(places, cache, get, sleep, now_fn, log, jitter=jitter)
+    upper = gfs.load(places, cache, now_fn(), gfs_get, log)
     now = now_fn()
+    out.alert = met.alert
+    out.note = "MET 問い合わせ %d(304 %d、置き場 %d、失敗 %d)、GFS %s" % (
+        met.requests, met.not_modified, met.cached, met.failed,
+        time.strftime("%d日%H時の周期", time.gmtime(upper.cycle)) if upper else "なし")
 
-    fresh = parse_each(places, items, lambda item, place: parse_location(item, place, now), log)
+    fresh = parse_each(places, records, lambda item, place: parse_location(item, place, now, upper), log)
     entries, out.carried, out.missing = merge(places, fresh, previous, now)
     out.fresh = len(fresh)
     new_weather = None
@@ -492,13 +412,13 @@ def build(places, weather=ABSENT, wind_published=ABSENT, wind_state=ABSENT, now_
     else:
         log("配れる地点が足りません(今回 %d、引き継ぎ %d、欠け %d)。前の天気を残します"
             % (out.fresh, out.carried, out.missing))
-        out.alert = not recent
+        out.alert = out.alert or not recent
 
-    wind_raw = build_wind(out, places, items, wind_state, wind_published, now, reset_wind, log)
+    wind_raw = build_wind(out, places, records, upper, cache, wind_state, wind_published, now, reset_wind, log)
 
     # Pages は丸ごと置き換わるので、作れなかった方は前の物をそのまま入れる。
     weather_file = new_weather or (weather_raw if previous else None)
-    if weather_file is None or (new_weather is None and out.wind not in ("first", "new")):
+    if weather_file is None or (new_weather is None and out.wind not in ("first", "new", "approx")):
         out.status = "skip" if recent else "fail"
         return out
     out.status = "publish"
@@ -527,8 +447,8 @@ INDEX_HTML = """<!doctype html>
 <meta charset="utf-8">
 <title>sora-weather-feed</title>
 <p><a href="weather.json">weather.json</a> <a href="wind.json">wind.json</a></p>
-<p><a href="https://open-meteo.com/">Weather data by Open-Meteo.com</a>
-(<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>).
+<p><a href="https://api.met.no/">Data from MET Norway</a>
+(<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>). Upper winds: NOAA GFS (public domain).
 Modified: converted to 9 weather types; winds accumulated for cloud motion.</p>
 <p>Geomagnetic Kp: NOAA Space Weather Prediction Center (public domain).</p>
 """
@@ -578,16 +498,25 @@ def main(argv=None):
     ap.add_argument("--min-age", type=int, default=0, help="前の配信がこの秒数より新しければ何もしない")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--reset-wind", action="store_true", help="風の積み上げを 0 から作り直す")
+    ap.add_argument("--cache", default="", help="取得の置き場のファイル(MET の決まりを実行をまたいで守る)")
+    ap.add_argument("--jitter", type=int, default=0, help="問い合わせの前に、この秒数までの間を無作為に置く")
     args = ap.parse_args(argv)
 
     places = load_places(args.places)
+    metno.check_user_agent()
     base = args.previous.rstrip("/")
+    cache = metno.load_cache(args.cache) if args.cache else {}
     out = build(
-        places,
+        places, cache=cache, jitter=args.jitter,
         weather=read_source(base + "/weather.json" if base else ""),
         wind_published=read_source(base + "/wind.json" if base else ""),
         wind_state=state.load(args.state_remote) if args.state_remote else ABSENT,
         min_age=args.min_age, force=args.force, reset_wind=args.reset_wind, kp_get=http_get)
+
+    if args.cache:  # 配れなくても、取った物と控える時刻は残す
+        metno.save_cache(args.cache, cache)
+    if out.note:
+        print(out.note)
 
     set_output("publish", "true" if out.status == "publish" else "false")
     set_output("alert", "true" if out.alert else "false")

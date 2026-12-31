@@ -1,7 +1,10 @@
-"""WMO の天気コードと雨・雪の量から、9種類の天候番号を決める。
+"""MET Norway の天気の記号(symbol_code)と雨の量から、9種類の天候番号を決める。
 
 番号は配信の約束なので変えない。増やす時は 10 以降を足す。0 は「不明」。
+記号の一覧: https://github.com/metno/weathericons/blob/main/weather/legend.csv
 """
+
+import re
 
 UNKNOWN = 0
 SUNNY = 1          # 晴れ
@@ -14,41 +17,35 @@ THUNDER = 7        # 雷雨
 SLEET = 8          # 霙
 SNOW = 9           # 雪
 
-# 大雨にする雨の強さ(mm/時)。WMO コード 65・82 の下限と同じ。
+# 大雨にする雨の強さ(mm/時)。MET の heavyrain は 1mm/時ほどから付くので、記号の heavy は使わず量で分ける。
 HEAVY_RAIN_MM_H = 7.6
-# 霙・雪の判定で「降っている」と見なす量(水に直した mm/時)。
-TRACE_MM_H = 0.1
-# Open-Meteo の降雪量は cm。7cm が水 10mm にあたる。
-SNOW_CM_TO_WATER_MM = 10.0 / 7.0
 
-_NO_PRECIP = {0: SUNNY, 1: SUNNY, 2: PARTLY_CLOUDY, 3: CLOUDY, 45: FOG, 48: FOG}
-_DRIZZLE_RAIN = {51, 53, 55, 61, 63, 65, 80, 81, 82}
-_FREEZING = {56, 57, 66, 67}
-_SNOW = {71, 73, 75, 77, 85, 86}
-_THUNDER = {95, 96, 97, 99}
-_HEAVY_CODES = {65, 82}
+_NO_PRECIP = {"clearsky": SUNNY, "fair": SUNNY, "partlycloudy": PARTLY_CLOUDY,
+              "cloudy": CLOUDY, "fog": FOG}
+# 公式の一覧には lightssleet…andthunder のように s が重なった綴りがあるので、lights? で受ける。
+_PRECIP = re.compile(r"(?:lights?|heavy)?(rain|sleet|snow)(showers)?(andthunder)?")
+_VARIANTS = ("day", "night", "polartwilight")
 
 
-def classify(wmo_code, rain_mm_h, snow_water_mm_h):
-    """天候番号を返す。知らないコードは UNKNOWN。
-
-    rain_mm_h は雨(rain + showers)の強さ、snow_water_mm_h は雪を水に直した強さ。
-    """
-    if wmo_code in _THUNDER:
-        return THUNDER
-    if wmo_code in _NO_PRECIP:
-        return _NO_PRECIP[wmo_code]
-    if wmo_code in _FREEZING:
-        # 着氷性の雨は9種類に無いので、冷たい雨として霙にする。
-        return SLEET
-    if wmo_code not in _DRIZZLE_RAIN and wmo_code not in _SNOW:
+def classify(symbol_code, precipitation_mm_h):
+    """天候番号を返す。知らない記号は UNKNOWN。"""
+    if not isinstance(symbol_code, str):
         return UNKNOWN
-    raining = rain_mm_h >= TRACE_MM_H
-    snowing = snow_water_mm_h >= TRACE_MM_H
-    if raining and snowing:
+    name, _, variant = symbol_code.partition("_")
+    if variant and variant not in _VARIANTS:
+        return UNKNOWN
+    if name in _NO_PRECIP:
+        return _NO_PRECIP[name]
+    m = _PRECIP.fullmatch(name)
+    if not m:
+        return UNKNOWN
+    kind, _, thunder = m.groups()
+    if thunder:
+        return THUNDER
+    if kind == "sleet":
         return SLEET
-    if wmo_code in _SNOW or (snowing and not raining):
+    if kind == "snow":
         return SNOW
-    if wmo_code in _HEAVY_CODES or rain_mm_h >= HEAVY_RAIN_MM_H:
+    if precipitation_mm_h >= HEAVY_RAIN_MM_H:
         return HEAVY_RAIN
     return LIGHT_RAIN

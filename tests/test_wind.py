@@ -14,10 +14,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 import build_feed as bf  # noqa: E402
+import gfs  # noqa: E402
 import reader  # noqa: E402
 import state  # noqa: E402
 import wind  # noqa: E402
-from test_feed import NOW, PLACES, places_in, reply  # noqa: E402
+from test_feed import NOW, PLACES, FakeGfs, down, ok_get  # noqa: E402
 
 H = 3600
 STEP = wind.STEP_SEC
@@ -297,23 +298,13 @@ class PreviousTest(unittest.TestCase):
 class BuildWindTest(unittest.TestCase):
     """天気と風を一緒に作る所。"""
 
-    def build(self, now, get=None, previous=None, **kw):
-        get = get or (lambda url, limit: self.reply(url, now))
+    def build(self, now, get=None, gfs_get=None, previous=None, **kw):
+        get = get or (lambda url, headers: ok_get(url, headers, now))
         if previous is not None:
             kw.setdefault("weather", ("found", previous.files["weather.json"]))
             kw.setdefault("wind_state", ("found", previous.files["wind.json"]))
-        return bf.build(PLACES, now_fn=lambda: now, get=get, sleep=lambda s: None,
-                        log=lambda m: None, **kw)
-
-    @staticmethod
-    def reply(url, now, change=None):
-        data = [reply(p, now) for p in places_in(url)]
-        for d in data:  # 風には次の時刻の区切りの値が要る
-            times = d["hourly"]["time"]
-            assert len(times) >= wind.FORECAST_HOURS
-        if change:
-            change(data)
-        return json.dumps(data).encode()
+        return bf.build(PLACES, now_fn=lambda: now, get=get, gfs_get=gfs_get or FakeGfs(),
+                        sleep=lambda s: None, log=lambda m: None, **kw)
 
     def test_first_and_next(self):
         a = self.build(NOW)
@@ -341,41 +332,79 @@ class BuildWindTest(unittest.TestCase):
 
     def test_weather_fails_wind_continues(self):
         a = self.build(NOW)
-
-        def get(url, limit):
-            return self.reply(url, NOW + H, lambda data: [d["current"].update(weather_code=None) for d in data])
-
-        out = self.build(NOW + H, get=get, previous=a)
+        out = self.build(NOW + H, get=down, previous=a)
         self.assertEqual((out.status, out.wind, out.alert), ("publish", "new", False))
         self.assertEqual(out.files["weather.json"], a.files["weather.json"])
 
     def test_wind_fails_weather_continues(self):
         a = self.build(NOW)
-
-        def get(url, limit):
-            return self.reply(url, NOW + H,
-                              lambda data: [d["hourly"].pop("wind_speed_400hPa") for d in data])
-
-        out = self.build(NOW + H, get=get, previous=a)
-        self.assertEqual((out.status, out.wind, out.fresh), ("publish", "kept", 3))
+        out = self.build(NOW + H, gfs_get=down, previous=a)
+        self.assertEqual((out.status, out.wind, out.fresh, out.alert), ("publish", "kept", 3, False))
         self.assertEqual(out.files["wind.json"], a.files["wind.json"])
         self.assertNotEqual(out.files["weather.json"], a.files["weather.json"])
+        self.assertNotIn(b'"hs"', out.files["weather.json"])   # 読む側は地上の風で代える
+
+    def test_long_outage_goes_to_surface_guess_without_jumps(self):
+        cache = {}
+        a = self.build(NOW, cache=cache)
+        end = cache["windUntil"]
+        b, files = a, [(NOW, a.files["wind.json"])]
+        for hour in range(1, 61):   # 偽の置き場が 60 時間止まる
+            now = NOW + hour * H
+            b = self.build(now, gfs_get=down, previous=b, cache=cache)
+            self.assertIn(b.wind, ("new", "kept", "approx"), hour)
+            self.assertEqual(b.alert, b.wind == "approx", hour)
+            files.append((now, b.files["wind.json"]))
+            # 近似に変わっても、GFS が届いていた時刻までの点は、前のまま
+            doc = json.loads(b.files["wind.json"])
+            low = doc["places"][0]["l"]
+            for i, value in enumerate(zip(low["s"], low["d"])):
+                if doc["t0"] + i * STEP <= end:
+                    self.assertEqual(value, (10, 200), (hour, i))
+        self.assertEqual((b.wind, cache["windUntil"] <= end + 40 * H), ("approx", True))
+        last = json.loads(b.files["wind.json"])["places"][0]["l"]
+        self.assertEqual((last["s"][-1], last["d"][-1]), (6, 20))   # 地上 3.44m/s 北風 → 1.8倍、20度右
+        for (made, old), (later, new) in zip(files, files[1:]):
+            for t in range(later - H, wind.ceil_step(made + PROMISE_SEC), 977):
+                self.assertLess(gap_m(position(old, PLACES[0], t), position(new, PLACES[0], t)), TOLERANCE_M)
+        # 戻れば GFS に戻り、ここでも飛ばない
+        c = self.build(NOW + 61 * H, previous=b, cache=cache)
+        self.assertEqual((c.wind, c.alert), ("new", False))
+        for t in range(NOW + 60 * H, wind.ceil_step(NOW + 60 * H + PROMISE_SEC), 977):
+            self.assertLess(gap_m(position(b.files["wind.json"], PLACES[0], t),
+                                  position(c.files["wind.json"], PLACES[0], t)), TOLERANCE_M)
+
+    def test_first_run_without_gfs_uses_surface_guess(self):
+        out = self.build(NOW, gfs_get=down)
+        self.assertEqual((out.status, out.wind, out.alert), ("publish", "approx", True))
+        doc = json.loads(out.files["wind.json"])
+        south = doc["places"][1]["l"]   # 南半球は左へ回す
+        self.assertEqual((south["s"][-1], south["d"][-1]), (6, 340))
+
+    def test_switching_source_keeps_cloud_positions(self):
+        """今公開中の形の wind.json(別の元の値)から続けても、雲が飛ばない。"""
+        previous, old = publish(None, NOW - H)
+        previous, old = publish(previous, NOW)
+        out = self.build(NOW + H, wind_published=("found", old), wind_state=("found", old))
+        self.assertEqual((out.wind, json.loads(out.files["wind.json"])["gen"]), ("new", NOW - H))
+        new = out.files["wind.json"]
+        for p in PLACES:
+            for t in range(NOW, wind.ceil_step(NOW + PROMISE_SEC), 600):
+                self.assertLess(gap_m(position(old, p, t), position(new, p, t)), TOLERANCE_M)
+            self.assertEqual(position(old, p, NOW)["key"], position(new, p, NOW)["key"])
 
     def test_all_fail_changes_nothing(self):
         a = self.build(NOW)
-
-        def down(url, limit):
-            raise urllib.error.URLError("down")
-
-        out = self.build(NOW + H, get=down, previous=a)
+        out = self.build(NOW + H, get=down, gfs_get=down, previous=a)
         self.assertEqual((out.status, out.files), ("skip", {}))
 
     def test_first_run_waits_for_enough_places(self):
-        def get(url, limit):
-            return self.reply(url, NOW, lambda data: [d["hourly"].pop("wind_speed_400hPa") for d in data[1:]])
+        def get(url, headers):
+            if "lat=35.69" in url:
+                return ok_get(url, headers, NOW)
+            raise urllib.error.URLError("down")
 
-        out = self.build(NOW, get=get)
-        self.assertEqual((out.status, out.wind), ("publish", "none"))
+        out = self.build(NOW, get=get, gfs_get=down)
         self.assertNotIn("wind.json", out.files)
 
     def test_unusable_result_keeps_previous(self):
@@ -387,6 +416,21 @@ class BuildWindTest(unittest.TestCase):
             wind.MAX_BYTES = limit
         self.assertEqual((out.status, out.wind, out.alert), ("publish", "broken", True))
         self.assertEqual(out.files["wind.json"], a.files["wind.json"])
+
+
+class SeriesTest(unittest.TestCase):
+    def test_direction_from_components(self):
+        for u, v, want in ((0, -10, 0), (-10, 0, 90), (0, 10, 180), (10, 0, 270)):
+            speed, direction = wind.from_uv(u, v)
+            self.assertAlmostEqual(speed, 10)
+            self.assertAlmostEqual(direction, want)
+
+    def test_series(self):
+        result = wind.series({0: [0, -10, 30, 0], STEP: [0, 10, 0, 30], 3600: [1, 1, 1, 1]})
+        self.assertEqual(result, {"l": {0: (10, 0), STEP: (10, 180)}, "h": {0: (30, 270), STEP: (30, 180)}})
+        for bad in ({}, {3600: [1, 1, 1, 1]}, {0: [900, 0, 0, 0]}, {0: [float("nan"), 0, 0, 0]}):
+            with self.assertRaises(bf.Invalid):
+                wind.series(bad)
 
 
 class SizeTest(unittest.TestCase):

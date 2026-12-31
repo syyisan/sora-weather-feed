@@ -1,14 +1,19 @@
 """python3 -m unittest discover -s tests"""
 
+import calendar
 import functools
+import gzip
 import http.server
 import io
 import datetime
 import json
+import math
 import os
+import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -18,49 +23,134 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 import build_feed as bf  # noqa: E402
+import common  # noqa: E402
 import convert as cv  # noqa: E402
+import gfs  # noqa: E402
+import metno  # noqa: E402
 import reader  # noqa: E402
 
+MIHON = os.path.join(ROOT, "tests", "mihon")
 NOW = 1_800_000_000 - (1_800_000_000 % 3600) + 15 * 60  # 毎時15分
 HOUR0 = NOW - 15 * 60
+SAMPLE_NOW = calendar.timegm((2026, 12, 31, 23, 15, 0))  # 実物の見本を取った時刻
 
 PLACES = [
     {"id": "tokyo", "lat": 35.69, "lon": 139.69},
     {"id": "sydney", "lat": -33.87, "lon": 151.21},
     {"id": "reykjavik", "lat": 64.15, "lon": -21.94},
 ]
+# 偽の GFS の風: (850hPa の速さ, 向き), (400hPa の速さ, 向き)
+UPPER = ((10.0, 200.0), (110.0, 251.0))
 
 
-def reply(place, now=NOW, **current):
-    """Open-Meteo の1地点ぶんの応答の形をした物。"""
-    cur = {"time": now - now % 900, "interval": 900, "temperature_2m": 11.34, "weather_code": 61,
-           "cloud_cover": 90, "precipitation": 0.3, "snowfall": 0.0,
-           "wind_speed_10m": 3.44, "wind_direction_10m": 360}
-    cur.update(current)
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def reply(place, now=NOW, temp=11.34, symbol="lightrain_day", cloud=90.0, precip=0.3,
+          speed=3.44, direction=360.0, elevation=40):
+    """MET の compact の応答の形をした物。気温は1時間ごとに1℃上がる。"""
     start = now - now % 3600
-    n = bf.REQUEST_HOURS
+
+    def row(i):
+        data = {"instant": {"details": {
+            "air_temperature": temp + i % 24, "cloud_area_fraction": cloud,
+            "wind_speed": speed, "wind_from_direction": direction}}}
+        span = "next_1_hours" if i < 60 else "next_6_hours"
+        data[span] = {"summary": {"symbol_code": symbol if i == 0 else "cloudy"},
+                      "details": {"precipitation_amount": precip if i == 0 else 0.0}}
+        return {"time": iso(start + (i if i < 60 else 60 + (i - 60) * 6) * 3600), "data": data}
+
     return {
-        "latitude": place["lat"] + 0.03, "longitude": place["lon"] - 0.03, "elevation": 40.0,
-        "current": cur,
-        "hourly": {
-            "time": [start + i * 3600 for i in range(n)],
-            "weather_code": [3] * n,
-            "temperature_2m": [i + 0.5 for i in range(n)],
-            "precipitation": [0.0] * n, "snowfall": [0.0] * n,
-            "wind_speed_850hPa": [9.97] * n, "wind_direction_850hPa": [200] * n,
-            "wind_speed_400hPa": [110.0] * n, "wind_direction_400hPa": [251] * n,
+        "type": "Feature",
+        "geometry": {"type": "Point", "coordinates": [place["lon"], place["lat"], elevation]},
+        "properties": {
+            "meta": {"updated_at": iso(start - 3600), "units": dict(metno.UNITS)},
+            "timeseries": [row(i) for i in range(70)],
         },
     }
 
 
-def places_in(url):
+def place_in(url):
     q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
-    pairs = zip(q["latitude"][0].split(","), q["longitude"][0].split(","))
-    return [{"lat": float(a), "lon": float(o)} for a, o in pairs]
+    return {"lat": float(q["lat"][0]), "lon": float(q["lon"][0])}
 
 
-def ok_get(url, limit, now=NOW):
-    return json.dumps([reply(p, now) for p in places_in(url)]).encode()
+def met_answer(body, now=NOW, status=200, **headers):
+    head = {"expires": metno.email.utils.formatdate(now + 1800, usegmt=True),
+            "last-modified": metno.email.utils.formatdate(now - 600, usegmt=True)}
+    head.update(headers)
+    return status, head, body
+
+
+def ok_get(url, headers, now=NOW, **kw):
+    return met_answer(json.dumps(reply(place_in(url), now, **kw)).encode(), now)
+
+
+def record(place=PLACES[0], now=NOW, **kw):
+    return metno.extract(json.dumps(reply(place, now, **kw)).encode())
+
+
+def grib(cycle, hour, level, parameter, value):
+    """全部の点が同じ値の GRIB2(詰め方 5.0、幅 0 ビット)。"""
+    def section(number, length, fields):
+        body = bytearray(length)
+        struct.pack_into(">IB", body, 0, length, number)
+        for offset, fmt, values in fields:
+            struct.pack_into(fmt, body, offset, *values)
+        return bytes(body)
+
+    when = time.gmtime(cycle)
+    count = gfs.NI * gfs.NJ
+    body = (section(1, 21, [(12, ">HBBBBB", when[:6])]) +
+            section(3, 72, [(6, ">I", (count,)), (30, ">II", (gfs.NI, gfs.NJ)),
+                            (46, ">II", (90_000_000, 0)), (63, ">II", (1_000_000, 1_000_000))]) +
+            section(4, 34, [(9, ">BB", (2, parameter)), (17, ">B", (1,)), (18, ">I", (hour,)),
+                            (22, ">B", (100,)), (24, ">I", (level * 100,))]) +
+            section(5, 21, [(5, ">I", (count,)), (11, ">f", (value,))]) +
+            section(6, 6, [(5, ">B", (255,))]) + section(7, 5, []) + b"7777")
+    return b"GRIB\0\0\0\2" + struct.pack(">Q", 16 + len(body)) + body
+
+
+class FakeGfs:
+    """偽の置き場。newest より新しい周期は 404。down の時は通信の失敗。"""
+
+    def __init__(self, upper=UPPER, newest=None, down=False):
+        self.upper, self.newest, self.down = upper, newest, down
+        self.urls = []
+
+    def fields(self, cycle, hour):
+        out = []
+        for i, level in enumerate(gfs.LEVELS):
+            speed, direction = self.upper[i]
+            a = math.radians(direction)
+            out.append([("UGRD", level, grib(cycle, hour, level, 2, -speed * math.sin(a))),
+                        ("VGRD", level, grib(cycle, hour, level, 3, -speed * math.cos(a)))])
+        return out[1] + out[0]  # 本物と同じく 400 が先
+
+    def __call__(self, url, limit, byte_range=None):
+        self.urls.append(url)
+        if self.down:
+            raise urllib.error.URLError("down")
+        name = url.split("/")
+        day, hh, file = name[-4][4:], name[-3], name[-1]
+        cycle = calendar.timegm(time.strptime(day + hh, "%Y%m%d%H"))
+        hour = int(file.split(".f")[1][:3])
+        if self.newest is not None and cycle > self.newest:
+            raise http_error(404)
+        items = []
+        for fname, level, data in self.fields(cycle, hour):
+            items.append((fname, "%d mb" % level, data))
+            if fname == "VGRD":
+                items.append(("ABSV", "%d mb" % level, b"x" * 9))  # 間の要らない項目
+        if url.endswith(".idx"):
+            lines, offset = [], 0
+            for n, (fname, level, data) in enumerate(items, 1):
+                lines.append("%d:%d:d=%s%s:%s:%s:fcst:" % (n, offset, day, hh, fname, level))
+                offset += len(data)
+            return ("\n".join(lines) + "\n").encode()
+        whole = b"".join(data for _, _, data in items)
+        return whole[byte_range[0]:byte_range[1] + 1]
 
 
 def http_error(code, reason=""):
@@ -69,11 +159,16 @@ def http_error(code, reason=""):
 
 
 def build(places=PLACES, previous=None, now=NOW, get=None, **kw):
-    get = get or (lambda url, limit: ok_get(url, limit, now))
+    get = get or (lambda url, headers: ok_get(url, headers, now))
     if previous is not None:
         kw.setdefault("weather", ("found", previous))
+    kw.setdefault("gfs_get", FakeGfs())
     return bf.build(places, now_fn=lambda: now, get=get,
                     sleep=lambda s: None, log=lambda m: None, **kw)
+
+
+def down(*args):
+    raise urllib.error.URLError("down")
 
 
 def raw_of(outcome):
@@ -85,26 +180,40 @@ def feed_of(outcome):
 
 
 class ConvertTest(unittest.TestCase):
-    TABLE = [
-        # コード, 雨 mm/h, 雪(水) mm/h, 期待
-        (0, 0, 0, cv.SUNNY), (1, 0, 0, cv.SUNNY), (2, 0, 0, cv.PARTLY_CLOUDY), (3, 0, 0, cv.CLOUDY),
-        (45, 0, 0, cv.FOG), (48, 0, 0, cv.FOG),
-        (51, 0.2, 0, cv.LIGHT_RAIN), (55, 1.2, 0, cv.LIGHT_RAIN), (61, 2.0, 0, cv.LIGHT_RAIN),
-        (63, 7.5, 0, cv.LIGHT_RAIN), (63, 7.6, 0, cv.HEAVY_RAIN), (65, 2.0, 0, cv.HEAVY_RAIN),
-        (80, 0.4, 0, cv.LIGHT_RAIN), (81, 9.0, 0, cv.HEAVY_RAIN), (82, 1.0, 0, cv.HEAVY_RAIN),
-        (95, 0, 0, cv.THUNDER), (96, 3, 0, cv.THUNDER), (97, 3, 0, cv.THUNDER), (99, 30, 1, cv.THUNDER),
-        (56, 0.3, 0, cv.SLEET), (57, 0.8, 0, cv.SLEET), (66, 1.5, 0, cv.SLEET), (67, 8.0, 0, cv.SLEET),
-        (61, 1.0, 0.5, cv.SLEET), (73, 0.5, 0.5, cv.SLEET), (85, 0.1, 0.1, cv.SLEET),
-        (61, 1.0, 0.09, cv.LIGHT_RAIN), (73, 0.09, 1.0, cv.SNOW),
-        (71, 0, 0.2, cv.SNOW), (75, 0, 3, cv.SNOW), (77, 0, 0, cv.SNOW), (86, 0, 2, cv.SNOW),
-        (61, 0, 0.5, cv.SNOW),
-        (4, 0, 0, cv.UNKNOWN), (58, 1, 0, cv.UNKNOWN), (100, 0, 0, cv.UNKNOWN),
-    ]
+    # 公式の一覧(weathericons の weather/legend.csv)の全部。s が重なる綴りも含む。
+    OFFICIAL = {
+        cv.SUNNY: "clearsky fair",
+        cv.PARTLY_CLOUDY: "partlycloudy",
+        cv.CLOUDY: "cloudy",
+        cv.FOG: "fog",
+        cv.LIGHT_RAIN: "lightrain rain heavyrain lightrainshowers rainshowers heavyrainshowers",
+        cv.THUNDER: "lightrainshowersandthunder rainshowersandthunder heavyrainshowersandthunder "
+                    "lightssleetshowersandthunder sleetshowersandthunder heavysleetshowersandthunder "
+                    "lightssnowshowersandthunder snowshowersandthunder heavysnowshowersandthunder "
+                    "lightrainandthunder rainandthunder heavyrainandthunder lightsleetandthunder "
+                    "sleetandthunder heavysleetandthunder lightsnowandthunder snowandthunder "
+                    "heavysnowandthunder",
+        cv.SLEET: "lightsleetshowers sleetshowers heavysleetshowers lightsleet sleet heavysleet",
+        cv.SNOW: "lightsnowshowers snowshowers heavysnowshowers lightsnow snow heavysnow",
+    }
 
     def test_table(self):
-        for code, rain, snow, want in self.TABLE:
-            with self.subTest(code=code, rain=rain, snow=snow):
-                self.assertEqual(cv.classify(code, rain, snow), want)
+        names = [(n, want) for want, text in self.OFFICIAL.items() for n in text.split()]
+        self.assertEqual(len(names), 41)
+        for name, want in names:
+            for variant in ("", "_day", "_night", "_polartwilight"):
+                with self.subTest(name=name + variant):
+                    self.assertEqual(cv.classify(name + variant, 0.5), want)
+
+    def test_amount_and_unknown(self):
+        self.assertEqual(cv.classify("rain", 7.5), cv.LIGHT_RAIN)
+        self.assertEqual(cv.classify("rain", 7.6), cv.HEAVY_RAIN)
+        self.assertEqual(cv.classify("lightrain", 9), cv.HEAVY_RAIN)
+        # MET の heavyrain は 1mm/時ほどから付く。今の「大雨」(7.6mm/時以上)の意味は変えない
+        self.assertEqual(cv.classify("heavyrain", 1.9), cv.LIGHT_RAIN)
+        self.assertEqual(cv.classify("snow", 30), cv.SNOW)
+        for bad in ("", "hail", "rain_noon", "heavyfog", "andthunder", None, 3):
+            self.assertEqual(cv.classify(bad, 1), cv.UNKNOWN, bad)
 
     def test_numbers_are_fixed(self):
         self.assertEqual(
@@ -112,84 +221,440 @@ class ConvertTest(unittest.TestCase):
              cv.HEAVY_RAIN, cv.THUNDER, cv.SLEET, cv.SNOW], list(range(10)))
 
 
+def upper_at(now=NOW, places=PLACES, **kw):
+    return gfs.load(places, {}, now, FakeGfs(**kw), log=lambda m: None)
+
+
 class ParseTest(unittest.TestCase):
     def test_values(self):
-        e = bf.parse_location(reply(PLACES[0], precipitation=2.0), PLACES[0], NOW)
-        self.assertEqual(e["w"], cv.HEAVY_RAIN)   # 15分で 2mm = 8mm/時
+        e = bf.parse_location(record(precip=8.0), PLACES[0], NOW, upper_at())
+        self.assertEqual(e["w"], cv.HEAVY_RAIN)
         self.assertEqual(e["p"], 8)
-        self.assertEqual((e["tc"], e["ws"], e["wd"], e["c"]), (11.3, 3.4, 0, 90))
+        # 気温は 11.34℃ から1時間で 1℃ 上がるので、15分では 11.59
+        self.assertEqual((e["tc"], e["ws"], e["wd"], e["c"]), (11.6, 3.4, 0, 90))
         self.assertEqual(e["f0"], HOUR0 + 3600)
         self.assertEqual(e["t"], NOW)
         self.assertEqual(len(e["fw"]), bf.FORECAST_SLOTS)
-        self.assertEqual(e["fc"][:3], [2, 3, 4])  # 1.5, 2.5, 3.5 は切り上げ
+        self.assertEqual(e["fc"][:3], [12, 13, 14])
+        self.assertEqual((e["ls"], e["ld"], e["hs"], e["hd"]), (10, 200, 110, 251))
         bf.check_entry(e)
 
-    def test_snow_amount_is_centimetres(self):
-        e = bf.parse_location(reply(PLACES[0], weather_code=73, precipitation=1.0, snowfall=0.7), PLACES[0], NOW)
-        self.assertEqual((e["w"], e["p"]), (cv.SNOW, 4))  # 0.7cm = 水1mm(15分)
+    def test_time_steps_and_direction_across_north(self):
+        r = record()
+        r["hours"][0][metno.FROM], r["hours"][1][metno.FROM] = 350, 30
+        self.assertEqual(bf.parse_location(r, PLACES[0], HOUR0 + 1800)["wd"], 10)
+        r["hours"][0][metno.FROM], r["hours"][1][metno.FROM] = 10, 330
+        self.assertEqual(bf.parse_location(r, PLACES[0], HOUR0 + 1800)["wd"], 350)
+        e = bf.parse_location(r, PLACES[0], HOUR0 + 2700 + 100)
+        self.assertEqual((e["t"], e["f0"]), (HOUR0 + 2700, HOUR0 + 3600))
+        self.assertEqual(bf.parse_location(r, PLACES[0], HOUR0)["f0"], HOUR0 + 3600)
 
-    def test_sleet_from_total_and_snow(self):
-        def kind(precipitation, snowfall):
-            d = reply(PLACES[0], weather_code=73, precipitation=precipitation, snowfall=snowfall)
-            return bf.parse_location(d, PLACES[0], NOW)["w"]
-
-        self.assertEqual(kind(1.0, 0.35), cv.SLEET)   # 水1.0のうち雪は0.5
-        self.assertEqual(kind(0.1, 0.07), cv.SNOW)    # 全部が雪
-        self.assertEqual(kind(0.3, 0.2), cv.SNOW)     # 引き算の丸めの残りは雨にしない
-        self.assertEqual(kind(0.3, 0.19), cv.SNOW)    # 残り 0.03mm(15分)は、4倍すると 0.1 を超える
-
-    def test_upper_wind(self):
-        def make(**change):
-            d = reply(PLACES[0])
-            for k, v in change.items():
-                d["hourly"][k] = [v] * len(d["hourly"]["time"])
-            return d
-
-        e = bf.parse_location(reply(PLACES[0]), PLACES[0], NOW)
-        self.assertEqual((e["ls"], e["ld"], e["hs"], e["hd"]), (10, 200, 110, 251))
-        d = reply(PLACES[0])  # 毎時15分なら切り捨ての時刻、45分なら次の時刻の値を使う
-        d["hourly"]["wind_speed_400hPa"][:2] = [1, 2]
-        self.assertEqual(bf.parse_location(d, PLACES[0], NOW)["hs"], 1)
-        d["current"]["time"] = HOUR0 + 2700
-        self.assertEqual(bf.parse_location(d, PLACES[0], NOW)["hs"], 2)
-        high = make()
-        high["elevation"] = 3627
-        e = bf.parse_location(high, PLACES[0], NOW)
+    def test_low_wind_on_high_ground(self):
+        e = bf.parse_location(record(elevation=3627), PLACES[0], NOW, upper_at())
         self.assertNotIn("ls", e)
+        self.assertNotIn("ld", e)
         self.assertEqual(e["hs"], 110)
-        for bad in (None, 500, "x"):
-            e = bf.parse_location(make(wind_speed_400hPa=bad), PLACES[0], NOW)
-            self.assertNotIn("hs", e)
-            self.assertNotIn("hd", e)
-            bf.check_entry(e)
+
+    def test_upper_wind_missing(self):
+        e = bf.parse_location(record(), PLACES[0], NOW, None)
+        for key in ("ls", "ld", "hs", "hd"):
+            self.assertNotIn(key, e)
         with self.assertRaises(bf.Invalid):
             bf.check_entry(dict(e, hs=3))   # 速さだけで向きが無い
-        with self.assertRaises(bf.Invalid):
-            bf.check_entry({k: v for k, v in e.items() if k != "ld"})
 
     def test_broken(self):
-        def broken(change):
-            d = reply(PLACES[0])
-            change(d)
-            with self.assertRaises(bf.Invalid):
-                bf.parse_location(d, PLACES[0], NOW)
+        def broken(change, now=NOW):
+            r = record()
+            change(r)
+            with self.assertRaises((bf.Invalid, TypeError, IndexError)):
+                bf.parse_location(r, PLACES[0], now)
 
-        broken(lambda d: d.pop("current"))
-        broken(lambda d: d.pop("hourly"))
-        broken(lambda d: d["current"].update(temperature_2m=None))
-        broken(lambda d: d["current"].update(temperature_2m="11"))
-        broken(lambda d: d["current"].update(temperature_2m=float("nan")))
-        broken(lambda d: d["current"].update(cloud_cover=101))
-        broken(lambda d: d["current"].update(weather_code=4))
-        broken(lambda d: d["current"].update(precipitation=-1))
-        broken(lambda d: d["current"].update(snowfall=None))
-        broken(lambda d: d["current"].update(time=NOW - 4 * 3600))
-        broken(lambda d: d["current"].update(interval=0))
-        broken(lambda d: d.update(latitude=0.0))
-        broken(lambda d: d["hourly"]["weather_code"].pop())
-        broken(lambda d: d["hourly"]["time"].__setitem__(5, d["hourly"]["time"][5] + 1))
-        broken(lambda d: [v.__delitem__(slice(10, None)) for v in d["hourly"].values()])
-        broken(lambda d: d["hourly"]["temperature_2m"].__setitem__(3, None))
+        broken(lambda r: r.update(lat=0.0))
+        broken(lambda r: r.pop("lon"))
+        broken(lambda r: r["hours"][0].__setitem__(metno.SYMBOL, "hail"))
+        broken(lambda r: r["hours"][0].__setitem__(metno.TEMP, "11"))
+        broken(lambda r: r["hours"][5].__setitem__(metno.T, r["hours"][5][metno.T] + 1))
+        broken(lambda r: r["hours"].__delitem__(slice(10, None)))
+        broken(lambda r: None, now=HOUR0 - 3600)          # 予報が先の時刻から
+        broken(lambda r: None, now=HOUR0 + 50 * 3600)     # 古くて、先が足りない
+
+    def test_date_boundary(self):
+        for minute in (23 * 60 + 59, 24 * 60, 24 * 60 + 1):
+            now = SAMPLE_NOW - SAMPLE_NOW % 86400 + minute * 60
+            e = bf.parse_location(record(now=SAMPLE_NOW), PLACES[0], now)
+            self.assertEqual(e["t"], now - now % 900)
+            self.assertEqual(e["f0"], now - now % 3600 + 3600)
+
+
+class ExtractTest(unittest.TestCase):
+    def sample(self, name):
+        with open(os.path.join(MIHON, "met_%s.json" % name), "rb") as f:
+            return f.read()
+
+    def test_real_samples(self):
+        places = {"tokyo": (35.69, 139.69), "longyearbyen": (78.22, 15.65), "suva": (-18.14, 178.44)}
+        for name, (lat, lon) in places.items():
+            with self.subTest(name=name):
+                r = metno.extract(self.sample(name))
+                self.assertGreaterEqual(len(r["hours"]), 48)
+                e = bf.parse_location(r, {"id": name, "lat": lat, "lon": lon}, SAMPLE_NOW)
+                bf.check_entry(e)
+                self.assertEqual(e["f0"], calendar.timegm((2027, 1, 1, 0, 0, 0)))
+                self.assertNotEqual(e["w"], 0)
+                self.assertNotIn(0, e["fw"])
+
+    def test_real_sample_values(self):
+        first = json.loads(self.sample("tokyo"))["properties"]["timeseries"][0]
+        r = metno.extract(self.sample("tokyo"))
+        now = r["hours"][0][metno.T]
+        e = bf.parse_location(r, PLACES[0], now)
+        details = first["data"]["instant"]["details"]
+        self.assertEqual((e["tc"], e["c"]), (details["air_temperature"],
+                                            bf._round_half_up(details["cloud_area_fraction"])))
+        self.assertEqual(e["w"], cv.SUNNY)  # clearsky_day
+
+    def test_broken_shapes(self):
+        def broken(change):
+            doc = json.loads(self.sample("tokyo"))
+            change(doc)
+            with self.assertRaises(bf.Invalid):
+                metno.extract(json.dumps(doc))
+
+        rows = lambda d: d["properties"]["timeseries"]
+        now = lambda d: rows(d)[3]["data"]["instant"]["details"]
+        broken(lambda d: d.pop("geometry"))
+        broken(lambda d: d["geometry"].update(coordinates=[1]))
+        broken(lambda d: d.pop("properties"))
+        broken(lambda d: d["properties"]["meta"].pop("updated_at"))
+        broken(lambda d: d["properties"]["meta"]["units"].update(wind_speed="km/h"))
+        broken(lambda d: rows(d).clear())
+        broken(lambda d: rows(d)[3].pop("time"))
+        broken(lambda d: now(d).pop("air_temperature"))
+        broken(lambda d: now(d).update(air_temperature=None))
+        broken(lambda d: now(d).update(cloud_area_fraction=101))
+        broken(lambda d: now(d).update(wind_speed=float("nan")))
+        broken(lambda d: now(d).update(wind_from_direction="N"))
+        broken(lambda d: rows(d)[3]["data"]["next_1_hours"].pop("summary"))
+        broken(lambda d: rows(d)[3]["data"]["next_1_hours"]["details"].update(precipitation_amount=-1))
+        broken(lambda d: rows(d)[5]["data"].pop("next_1_hours"))   # 1時間ごとが短すぎる
+        broken(lambda d: rows(d).__delitem__(5))                   # 時刻が飛ぶ
+        for body in (b"", b"<html>", b"[]", b"null", b'{"error":true}', self.sample("tokyo")[:2000]):
+            with self.assertRaises(bf.Invalid):
+                metno.extract(body)
+
+
+class Server:
+    """呼ばれ方を記録する偽の MET。"""
+
+    def __init__(self, now=NOW, answers=()):
+        self.now, self.answers, self.calls, self.waits = now, list(answers), [], []
+
+    def get(self, url, headers):
+        self.calls.append((url, dict(headers)))
+        answer = self.answers.pop(0) if self.answers else None
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer or ok_get(url, headers, self.now)
+
+    def fetch(self, cache, now=None, places=PLACES):
+        self.now = now or self.now
+        del self.calls[:]
+        return metno.fetch_all(places, cache, self.get, self.waits.append, lambda: self.now,
+                               log=lambda m: None)
+
+
+class RulesTest(unittest.TestCase):
+    """MET Norway の利用の決まり。"""
+
+    def test_request(self):
+        url = metno.request_url({"lat": 35.123456789, "lon": -139.5})
+        self.assertEqual(url, "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=35.1235&lon=-139.5")
+        self.assertEqual(metno.request_url({"lat": 0, "lon": 180}).split("?")[1], "lat=0&lon=180")
+
+    def test_cached_for_three_hours_and_if_modified_since(self):
+        server, cache = Server(), {}
+        records, stats = server.fetch(cache)
+        self.assertEqual((len(records), stats.requests), (3, 3))
+        self.assertNotIn("If-Modified-Since", server.calls[0][1])
+        self.assertTrue(all(w >= 0.25 for w in server.waits))   # 毎秒4回まで
+        for later in (1, 3600, 3 * 3600 - 1):     # Expires(30分)を過ぎても、3時間は取らない
+            records, stats = server.fetch(cache, NOW + later)
+            self.assertEqual((len(records), stats.requests, stats.cached), (3, 0, 3))
+        modified = cache["places"]["tokyo"]["lm"]
+        server.answers = [met_answer(b"", NOW + 3 * 3600, status=304)] * 3
+        records, stats = server.fetch(cache, NOW + 3 * 3600)
+        self.assertEqual((len(records), stats.requests, stats.not_modified), (3, 3, 3))
+        self.assertEqual(server.calls[0][1], {"If-Modified-Since": modified})
+        self.assertEqual(cache["places"]["tokyo"]["lm"], modified)
+
+    def test_expires_later_than_three_hours(self):
+        late = metno.email.utils.formatdate(NOW + 5 * 3600, usegmt=True)
+        server, cache = Server(), {}
+        server.answers = [ok_get(metno.request_url(p), {})[:1] + ({"expires": late},) +
+                          ok_get(metno.request_url(p), {})[2:] for p in PLACES]
+        server.fetch(cache)
+        self.assertEqual(server.fetch(cache, NOW + 4 * 3600)[1].requests, 0)
+        self.assertEqual(server.fetch(cache, NOW + 5 * 3600)[1].requests, 3)
+
+    def test_moved_place_is_asked_again(self):
+        server, cache = Server(), {}
+        server.fetch(cache)
+        moved = [dict(PLACES[0], lat=34.0)] + PLACES[1:]
+        self.assertEqual(server.fetch(cache, places=moved)[1].requests, 1)
+        self.assertNotIn("If-Modified-Since", server.calls[0][1])
+
+    def test_429_stops_and_holds(self):
+        server, cache = Server(answers=[(429, {}, b"")]), {}
+        records, stats = server.fetch(cache)
+        self.assertEqual((len(records), stats.requests, stats.alert), (0, 1, True))
+        records, stats = server.fetch(cache, NOW + 1800)
+        self.assertEqual((stats.requests, stats.alert), (0, True))
+        self.assertEqual(server.fetch(cache, NOW + 3601)[1].requests, 3)
+
+    def test_429_retry_after_and_403(self):
+        for answer, wait in (((429, {"retry-after": "7200"}, b""), 7200), ((403, {}, b""), 6 * 3600)):
+            server, cache = Server(answers=[answer]), {}
+            server.fetch(cache)
+            self.assertEqual(server.fetch(cache, NOW + wait - 60)[1].requests, 0)
+            self.assertEqual(server.fetch(cache, NOW + wait + 1)[1].requests, 3)
+
+    def test_new_name_ends_hold(self):
+        server, cache = Server(answers=[(403, {}, b"")]), {}
+        server.fetch(cache)
+        with mock.patch.object(metno, "USER_AGENT", "other/1 example.org"):
+            self.assertEqual(server.fetch(cache, NOW + 60)[1].requests, 3)
+
+    def test_deprecated_warns(self):
+        server = Server(answers=[met_answer(json.dumps(reply(PLACES[0])).encode(), status=203)])
+        records, stats = server.fetch({})
+        self.assertEqual((len(records), stats.alert), (3, True))
+
+    def test_server_error_retries_once_then_gives_up(self):
+        server = Server(answers=[(503, {}, b"")])
+        records, stats = server.fetch({})
+        self.assertEqual((len(records), stats.requests), (3, 4))
+        self.assertIn(metno.RETRY_WAIT, server.waits)
+        places = [{"id": "p%d" % i, "lat": i * 0.5, "lon": 10.0} for i in range(40)]
+        for answer in ((500, {}, b""), OSError("down")):
+            server = Server(answers=[answer] * 100)
+            records, stats = server.fetch({}, places=places)
+            self.assertEqual((len(records), stats.requests), (0, metno.MAX_FAILURES * 2))
+
+    def test_client_error_is_not_retried(self):
+        server, cache = Server(answers=[(400, {}, b"")] * 3), {}
+        self.assertEqual(server.fetch(cache)[1].requests, 3)
+        self.assertEqual(server.fetch(cache, NOW + 3600)[1].requests, 0)
+
+    def test_broken_answer_keeps_old_record(self):
+        server, cache = Server(), {}
+        server.fetch(cache)
+        server.answers = [met_answer(b"<html>", NOW + 3 * 3600)] * 3
+        records, stats = server.fetch(cache, NOW + 3 * 3600)
+        self.assertEqual((len(records), stats.failed), (3, 3))
+
+    def test_old_cache_is_not_used(self):
+        server, cache = Server(), {}
+        server.fetch(cache)
+        for later, want in ((metno.CACHE_MAX_SEC - 1, 3), (metno.CACHE_MAX_SEC, 0)):
+            server.answers = [OSError("down")] * 6
+            self.assertEqual(len(server.fetch(cache, NOW + later)[0]), want)
+
+    def test_old_model_is_not_used(self):
+        stale = reply(PLACES[0])
+        stale["properties"]["meta"]["updated_at"] = iso(NOW - metno.MODEL_MAX_AGE_SEC)
+        records, _ = Server(answers=[met_answer(json.dumps(stale).encode())]).fetch({})
+        self.assertNotIn("tokyo", records)
+
+    def test_deadline(self):
+        ticks = iter(range(0, 10_000, 100))
+        records, stats = metno.fetch_all(PLACES, {}, lambda u, h: ok_get(u, h), lambda s: None, lambda: NOW,
+                                         log=lambda m: None, clock=lambda: next(ticks))
+        self.assertEqual(stats.requests, 2)
+
+    def test_jitter_only_when_asking(self):
+        waits, cache = [], {}
+        for _ in range(2):
+            metno.fetch_all(PLACES, cache, ok_get, waits.append, lambda: NOW, jitter=1000,
+                            log=lambda m: None)
+        self.assertEqual(len(waits), 4)
+
+    def test_cache_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "_cache", "feed.json.gz")
+            self.assertEqual(metno.load_cache(path), {"v": 1})
+            cache = {}
+            Server().fetch(cache)
+            metno.save_cache(path, cache)
+            self.assertEqual(Server().fetch(metno.load_cache(path))[1].requests, 0)
+            broken = json.loads(json.dumps(cache))
+            broken["places"]["tokyo"]["exp"] = "x"
+            broken["places"]["sydney"]["data"]["hours"] = [[1]]
+            metno.save_cache(path, broken)
+            self.assertEqual(Server().fetch(metno.load_cache(path))[1].requests, 2)
+            with open(path, "wb") as f:
+                f.write(b"junk")
+            self.assertEqual(metno.load_cache(path), {"v": 1})
+
+    def test_copy_must_change_user_agent(self):
+        metno.check_user_agent("app/1 github.com/me/app", "me/app")
+        metno.check_user_agent("app/1 github.com/me/app", "")
+        metno.check_user_agent("app/1 https://example.org", "someone/app")
+        with self.assertRaises(bf.Invalid):
+            metno.check_user_agent("app/1 github.com/me/app", "someone/app")
+        metno.check_user_agent(common.USER_AGENT, "")
+
+    def test_headers_gzip_redirect_and_kept_connection(self):
+        seen, ports = [], set()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def answer(self, status, body=b"", **headers):
+                self.send_response(status)
+                for k, v in headers.items():
+                    self.send_header(k.replace("_", "-"), v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                seen.append((self.path, dict(self.headers)))
+                ports.add(self.client_address[1])
+                if self.path.startswith("/moved"):
+                    self.answer(301, Location="/a?lat=1")
+                elif self.headers.get("If-Modified-Since"):
+                    self.answer(304, Expires="x")
+                elif self.path == "/limit":
+                    self.answer(429, b"slow down", Retry_After="5")
+                else:
+                    self.answer(200, gzip.compress(b'{"a":1}'), Content_Encoding="gzip")
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            url = "http://127.0.0.1:%d" % server.server_port
+            client = metno.Http()
+            try:
+                status, _, body = client(url + "/a?lat=1", {})
+                again = client(url + "/a?lat=1", {"If-Modified-Since": "Thu, 31 Dec 2026 22:42:41 GMT"})
+                moved = client(url + "/moved", {})
+                limited = client(url + "/limit", {})
+                connections = len(ports)
+                client.connection.sock.shutdown(2)   # 使い回しの接続が切れていた
+                reopened = client(url + "/a", {})
+            finally:
+                client.close()
+                server.shutdown()
+        self.assertEqual((status, body, again[0], again[2]), (200, b'{"a":1}', 304, b""))
+        self.assertEqual((moved[0], moved[2], reopened[0]), (200, b'{"a":1}', 200))
+        self.assertEqual((limited[0], limited[1]["retry-after"], limited[2]), (429, "5", b""))
+        self.assertEqual(connections, 1)
+        self.assertEqual(seen[0][0], "/a?lat=1")
+        self.assertEqual(seen[0][1]["User-Agent"], common.USER_AGENT)
+        self.assertEqual(seen[0][1]["Accept-Encoding"], "gzip")
+        self.assertEqual(seen[1][1]["If-Modified-Since"], "Thu, 31 Dec 2026 22:42:41 GMT")
+
+
+class GfsTest(unittest.TestCase):
+    CYCLE = calendar.timegm((2026, 12, 31, 18, 0, 0))
+
+    def test_real_sample(self):
+        with open(os.path.join(MIHON, "gfs_ugrd_850.grib2"), "rb") as f:
+            body = f.read()
+        (key, cycle, hour, values), = gfs.messages(body)
+        self.assertEqual((key, cycle, hour, len(values)), (("UGRD", 850), self.CYCLE, 0, 65160))
+        # 期待する値は eccodes で展開した物と一致することを確かめた
+        for (lat, lon), want in (((35.69, 139.69), 7.5959), ((78.22, 15.65), 0.8798),
+                                 ((-18.14, 178.44), -3.5654), ((0.0, 179.75), -5.3183),
+                                 ((0.0, -179.75), -5.1858), ((90.0, 0.0), -10.5058), ((-90.0, 0.0), -3.9158)):
+            self.assertAlmostEqual(gfs.sample(values, lat, lon), want, places=4, msg=(lat, lon))
+        for bad in (b"junk", body[:-10], body[:100], body.replace(b"7777", b"7778")):
+            with self.assertRaises(bf.Invalid):
+                gfs.messages(bad)
+
+    def test_index(self):
+        with open(os.path.join(MIHON, "gfs.idx")) as f:
+            text = f.read()
+        self.assertEqual(gfs.ranges(text), [(19873989, 19982275), (28192904, 28352068)])
+        with self.assertRaises(bf.Invalid):
+            gfs.ranges(text.replace("VGRD:850", "TMP:850"))
+
+    def test_date_line_and_poles(self):
+        values = [float(r * 1000 + c) for r in range(gfs.NJ) for c in range(gfs.NI)]
+        self.assertEqual(gfs.sample(values, 90, 0), 0)
+        self.assertEqual(gfs.sample(values, -90, 0), 180000)
+        self.assertEqual(gfs.sample(values, 0, 180), gfs.sample(values, 0, -180))
+        self.assertEqual(gfs.sample(values, 90, -0.5), 179.5)   # 359度と0度の間
+        self.assertEqual(gfs.sample(values, 90, -179.5), 180.5)
+
+    def load(self, cache, now=NOW, **kw):
+        get = FakeGfs(**kw)
+        return gfs.load(PLACES, cache, now, get, log=lambda m: None), get.urls
+
+    def test_fetches_new_cycle_once(self):
+        cache = {}
+        upper, urls = self.load(cache)
+        self.assertEqual(upper.cycle, (NOW - gfs.READY_SEC) // gfs.CYCLE_SEC * gfs.CYCLE_SEC)
+        self.assertLessEqual(min(upper.times), NOW - 3 * 3600)
+        self.assertGreaterEqual(upper.until, NOW + 36 * 3600)
+        self.assertEqual(len(urls), 3 * len([u for u in urls if u.endswith(".idx")]))  # .idx と範囲2つ
+        again, urls = self.load(json.loads(json.dumps(cache)))
+        self.assertEqual((urls, again.cycle), ([], upper.cycle))
+        self.assertEqual(again.points("tokyo"), upper.points("tokyo"))
+
+    def test_not_ready_uses_older_cycle(self):
+        newest = (NOW - gfs.READY_SEC) // gfs.CYCLE_SEC * gfs.CYCLE_SEC - gfs.CYCLE_SEC
+        upper, _ = self.load({}, newest=newest)
+        self.assertEqual(upper.cycle, newest)
+
+    def test_down_uses_saved_cycle_for_a_while(self):
+        cache = {}
+        upper, _ = self.load(cache)
+        later, _ = self.load(cache, now=NOW + 7 * 3600, down=True)
+        self.assertEqual(later.cycle, upper.cycle)
+        self.assertIsNone(self.load(cache, now=NOW + 30 * 3600, down=True)[0])
+        self.assertIsNone(self.load({}, down=True)[0])
+
+    def test_broken_answers(self):
+        for body in (b"", b"<html>", b"1:0:d=x:UGRD:400 mb:anl:\n"):
+            self.assertIsNone(gfs.load(PLACES, {}, NOW, lambda *a: body, log=lambda m: None))
+        fake = FakeGfs()
+
+        def shifted(url, limit, byte_range=None):   # 別の周期の中身が来た
+            if byte_range:
+                url = url.replace("/atmos/", "/atmos/").replace("f0", "f1")
+            return fake(url, limit, byte_range)
+
+        self.assertIsNone(gfs.load(PLACES, {}, NOW, shifted, log=lambda m: None))
+        high = FakeGfs(upper=((500.0, 0.0), (500.0, 0.0)))
+        self.assertIsNone(gfs.load(PLACES, {}, NOW, high, log=lambda m: None))
+
+    def test_interpolates_between_steps(self):
+        upper = gfs.Upper(0, {0: {"a": [0, 0, 10, 0]}, 10800: {"a": [6, 0, 10, 0]}})
+        self.assertEqual(upper.at("a", 3600), [2, 0, 10, 0])
+        self.assertEqual(upper.at("a", 10800), [6, 0, 10, 0])
+        self.assertIsNone(upper.at("a", 14400))
+        self.assertIsNone(upper.at("b", 0))
+
+
+def get_with(change, now=NOW, target="sydney"):
+    """target の地点の応答だけを作り替える偽の MET。"""
+    wanted = next(p for p in PLACES if p["id"] == target)
+
+    def get(url, headers):
+        if url == metno.request_url(wanted):
+            return change(url)
+        return ok_get(url, headers, now)
+
+    return get
+
+
+def bad_temperature(url, now=NOW):
+    doc = reply(place_in(url), now)
+    doc["properties"]["timeseries"][0]["data"]["instant"]["details"]["air_temperature"] = None
+    return met_answer(json.dumps(doc).encode(), now)
 
 
 class BuildTest(unittest.TestCase):
@@ -199,97 +664,109 @@ class BuildTest(unittest.TestCase):
         f = feed_of(out)
         self.assertEqual(f["v"], 1)
         self.assertEqual(f["made"], NOW)
-        self.assertIn("Open-Meteo", f["src"])
         self.assertEqual([p["id"] for p in f["places"]], ["tokyo", "sydney", "reykjavik"])
+        self.assertFalse(out.alert)
 
-    def test_request(self):
-        url = bf.request_url(PLACES)
-        q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
-        n = len(q["current"][0].split(",")) + len(q["hourly"][0].split(","))
-        self.assertEqual(n, 15)
-        self.assertEqual(q["wind_speed_unit"], ["ms"])
-        self.assertEqual(q["timeformat"], ["unixtime"])
+    def test_shape_is_unchanged(self):
+        """公開中のワールドが読む形。項目を増やしたり減らしたりしない。"""
+        out = build()
+        f = feed_of(out)
+        self.assertEqual(set(f), {"v", "made", "src", "url", "maxKm", "maxAge", "places"})
+        self.assertEqual(set(f["places"][0]), {"id", "la", "lo", "t", "w", "c", "p", "tc", "ws", "wd",
+                                               "ls", "ld", "hs", "hd", "f0", "fw", "fc"})
+        w = json.loads(out.files["wind.json"])
+        self.assertEqual(set(w), {"v", "made", "gen", "step", "t0", "knots", "src", "url", "maxKm", "places"})
+        self.assertEqual(set(w["places"][0]), {"id", "la", "lo", "b", "l", "h"})
+        self.assertEqual((w["places"][0]["l"]["s"][0], w["places"][0]["l"]["d"][0]), (10, 200))
+        self.assertEqual((w["places"][0]["h"]["s"][0], w["places"][0]["h"]["d"][0]), (110, 251))
+
+    def test_credit_text_fits_the_world(self):
+        """ワールドは src を160字まで、最初の1文を90字まで、< > \\ の無い英数字だけ出す。"""
+        src = feed_of(build())["src"]
+        self.assertLessEqual(len(src), 160)
+        self.assertLessEqual(len(src.split(". ")[0]), 90)
+        self.assertTrue(all(" " <= c <= "~" and c not in "<>\\" for c in src))
+        for word in ("Data from MET Norway", "CC BY 4.0", "creativecommons.org/licenses/by/4.0",
+                     "9 weather types", "GFS"):
+            self.assertIn(word, src)
+        for text in (src, bf.INDEX_HTML, feed_of(build())["url"]):
+            self.assertNotIn("Meteo", text)
 
     def test_one_broken_place_keeps_previous_value(self):
         before = raw_of(build(now=NOW - 3600))
-
-        def get(url, limit):
-            data = json.loads(ok_get(url, limit))
-            data[1]["current"]["temperature_2m"] = None
-            return json.dumps(data).encode()
-
-        out = build(previous=before, get=get)
+        out = build(previous=before, get=get_with(bad_temperature))
         self.assertEqual((out.status, out.fresh, out.carried, out.missing), ("publish", 2, 1, 0))
         sydney = feed_of(out)["places"][1]
         self.assertEqual((sydney["id"], sydney["t"]), ("sydney", NOW - 3600))
 
     def test_one_broken_place_without_previous_is_left_out(self):
-        def get(url, limit):
-            data = json.loads(ok_get(url, limit))
-            data[0] = {"error": True}
-            return json.dumps(data).encode()
-
-        out = build(get=get)
+        out = build(get=get_with(lambda url: met_answer(b'{"error":true}'), target="tokyo"))
         self.assertEqual((out.status, out.missing), ("publish", 1))
         self.assertEqual([p["id"] for p in feed_of(out)["places"]], ["sydney", "reykjavik"])
 
-    def test_one_chunk_fails(self):
-        places = [{"id": "p%d" % i, "lat": i * 0.5, "lon": 10.0} for i in range(150)]
-        calls = []
+    def test_some_places_fail(self):
+        places = [{"id": "p%d" % i, "lat": i * 0.5, "lon": 10.0} for i in range(30)]
 
-        def get(url, limit):
-            asked = places_in(url)
-            calls.append(len(asked))
-            if asked[0]["lat"] == 25.0:  # 2つ目のまとまり
+        def get(url, headers):
+            if place_in(url)["lat"] in (1.0, 5.0, 9.0):
                 raise urllib.error.URLError("down")
-            return ok_get(url, limit)
+            return ok_get(url, headers)
 
         out = build(places, get=get)
-        self.assertEqual((out.status, out.fresh, out.missing), ("publish", 100, 50))
-        self.assertEqual(calls, [50, 50, 50, 50, 50])  # 失敗したまとまりは2回やり直す
+        self.assertEqual((out.status, out.fresh, out.missing), ("publish", 27, 3))
 
     def test_too_many_missing_is_not_published(self):
-        def get(url, limit):
-            data = json.loads(ok_get(url, limit))
-            data[0] = data[1] = None
-            return json.dumps(data).encode()
+        def get(url, headers):
+            if place_in(url)["lat"] != PLACES[2]["lat"]:
+                return met_answer(b"null")
+            return ok_get(url, headers)
 
         self.assertEqual(build(get=get).status, "fail")
 
     def test_all_fail(self):
-        def down(url, limit):
-            raise urllib.error.URLError("down")
-
         for age, want in ((3600, "skip"), (4 * 3600, "fail")):
-            out = build(previous=raw_of(build(now=NOW - age)), get=down)
+            out = build(previous=raw_of(build(now=NOW - age)), get=down, gfs_get=down)
             self.assertEqual((out.status, out.files), (want, {}))
-        self.assertEqual(build(get=down).status, "fail")
+        self.assertEqual(build(get=down, gfs_get=down).status, "fail")
 
     def test_broken_body(self):
-        for body in (b"", b"<html>", b'{"error":true}', b"[]", b"[1,2,3]", b'[{"current":{}}]'):
+        for body in (b"", b"<html>", b'{"error":true}', b"[]", b"[1,2,3]", b'{"geometry":{}}'):
             with self.subTest(body=body):
-                out = build(get=lambda url, limit: body)
+                out = build(get=lambda url, headers: met_answer(body))
                 self.assertEqual((out.status, out.files), ("fail", {}))
+
+    def test_stale_data_is_not_published(self):
+        out = build(get=lambda url, headers: ok_get(url, headers, NOW - 3 * 86400))
+        self.assertEqual((out.status, out.files), ("fail", {}))
+
+    def test_saved_answers_cover_an_outage(self):
+        cache = {}
+        a = build(now=NOW, cache=cache)
+        out = build(previous=raw_of(a), now=NOW + 4 * 3600, get=down, cache=cache)
+        self.assertEqual((out.status, out.fresh, out.carried), ("publish", 3, 0))
+        self.assertEqual(feed_of(out)["places"][0]["t"], NOW + 4 * 3600)
+        out = build(previous=raw_of(a), now=NOW + 7 * 3600, get=down, cache=cache)
+        self.assertNotIn("weather.json", {k for k, v in out.files.items() if v != raw_of(a)})
+
+    def test_429_keeps_previous_and_alerts(self):
+        before = raw_of(build(now=NOW - 3600))
+        out = build(previous=before, get=lambda url, headers: (429, {}, b""))
+        self.assertTrue(out.alert)
+        self.assertEqual(out.files.get("weather.json", before), before)
 
     def test_old_values_are_dropped(self):
         before = raw_of(build(now=NOW - bf.MAX_AGE_SEC - 60))
-
-        def get(url, limit):
-            data = json.loads(ok_get(url, limit))
-            data[2] = None
-            return json.dumps(data).encode()
-
-        out = build(previous=before, get=get)
+        out = build(previous=before, get=get_with(bad_temperature, target="reykjavik"))
         self.assertEqual((out.carried, out.missing), (0, 1))
 
     def test_moved_place_is_not_carried(self):
         before = raw_of(build(now=NOW - 3600))
         moved = [dict(PLACES[0], lat=34.0)] + PLACES[1:]
 
-        def get(url, limit):
-            data = json.loads(ok_get(url, limit))
-            data[0] = None
-            return json.dumps(data).encode()
+        def get(url, headers):
+            if "lat=34" in url:
+                return met_answer(b"null")
+            return ok_get(url, headers)
 
         self.assertEqual(build(moved, previous=before, get=get).missing, 1)
 
@@ -306,45 +783,12 @@ class BuildTest(unittest.TestCase):
     def test_skip_when_fresh(self):
         before = raw_of(build(now=NOW - 600))
 
-        def never(url, limit):
+        def never(*args):
             raise AssertionError("取りに行った")
 
-        self.assertEqual(build(previous=before, get=never, min_age=2400).status, "skip")
+        self.assertEqual(build(previous=before, get=never, gfs_get=never, min_age=2400).status, "skip")
         self.assertEqual(build(previous=before, min_age=2400, force=True).status, "publish")
         self.assertEqual(build(previous=before, min_age=300).status, "publish")
-
-    def test_minute_limit_waits_once(self):
-        calls, waits = [], []
-
-        def get(url, limit):
-            calls.append(1)
-            if len(calls) == 1:
-                raise http_error(429, "Minutely API request limit exceeded.")
-            return ok_get(url, limit)
-
-        data = bf.fetch_chunk(PLACES, get, waits.append)
-        self.assertEqual((len(data), waits), (3, [bf.MINUTE_LIMIT_WAIT]))
-
-    def test_daily_limit_stops_at_once(self):
-        calls = []
-
-        def get(url, limit):
-            calls.append(1)
-            raise http_error(429, "Daily API request limit exceeded.")
-
-        places = [{"id": "p%d" % i, "lat": 1.0, "lon": 1.0} for i in range(120)]
-        self.assertEqual(build(places, get=get).status, "fail")
-        self.assertEqual(len(calls), 1)
-
-    def test_client_error_is_not_retried(self):
-        calls = []
-
-        def get(url, limit):
-            calls.append(1)
-            raise http_error(400)
-
-        build(get=get)
-        self.assertEqual(len(calls), 1)
 
     def test_too_large_is_refused(self):
         with mock.patch.object(bf, "MAX_FEED_BYTES", 100):
@@ -358,22 +802,29 @@ class BuildTest(unittest.TestCase):
                 json.dump(PLACES, f)
             out = os.path.join(d, "site")
             output = os.path.join(d, "output")
+            cache = os.path.join(d, "_cache", "feed.json.gz")
 
-            def down(url, limit):
-                raise urllib.error.URLError("down")
-
-            args = ["--places", places, "--out", out]
+            args = ["--places", places, "--out", out, "--cache", cache]
             quiet = mock.patch("sys.stdout", new_callable=io.StringIO)
-            env = mock.patch.dict(os.environ, {"GITHUB_OUTPUT": output})
-            with quiet, env, mock.patch.object(bf, "RETRY_WAITS", ()):
-                with mock.patch.object(bf, "fetch_all", lambda *a, **k: {}):
+            env = mock.patch.dict(os.environ, {"GITHUB_OUTPUT": output, "GITHUB_REPOSITORY": ""})
+            real = bf.build
+
+            def fake(get, gfs_get):
+                def run(places, **k):
+                    k.update(kp_get=None, ovation_get=None) if "ovation_get" in k else k.update(kp_get=None)
+                    return real(places, now_fn=lambda: NOW, get=get, gfs_get=gfs_get,
+                                sleep=lambda s: None, log=lambda m: None, **k)
+                return run
+
+            with quiet, env:
+                with mock.patch.object(bf, "build", fake(down, down)):
                     self.assertEqual(bf.main(args), 1)
                 self.assertFalse(os.path.exists(out))
-                real = bf.build
-                with mock.patch.object(bf, "build", lambda places, **k: real(
-                        places, now_fn=lambda: NOW, get=ok_get, log=lambda m: None, **k)):
+                self.assertTrue(os.path.exists(cache))   # 配れなくても置き場は残す
+                with mock.patch.object(bf, "build", fake(ok_get, FakeGfs())):
                     self.assertEqual(bf.main(args), 0)
             self.assertEqual(sorted(os.listdir(out)), ["index.html", "weather.json", "wind.json"])
+            self.assertEqual(len(metno.load_cache(cache)["places"]), 3)
             with open(output, encoding="utf-8") as f:
                 text = f.read()
             self.assertIn("publish=false", text)
@@ -434,10 +885,21 @@ class PlacesTest(unittest.TestCase):
                     "f0": NOW, "fw": [9] * 16, "fc": [-40] * 16}
                    for p in self.places]
         self.assertLessEqual(len(bf.encode_feed(bf.make_feed(entries, NOW))), bf.MAX_FEED_BYTES)
-        per_run = len(self.places) * max(1.0, (len(bf.CURRENT_VARS) + len(bf.HOURLY_VARS)) / 10)
-        self.assertLess(per_run, 600)          # 1分の上限
-        self.assertLess(per_run * 36, 10_000)  # 1日の上限(40分おきに走り続けても)
-        self.assertLess(per_run * 24 * 31, 300_000)
+        # 1回に全地点を順に聞いても(1件に1秒かかっても)、時間の枠に入る。速さは毎秒4回まで。
+        self.assertLess(len(self.places) * (metno.REQUEST_INTERVAL + 1.0), metno.DEADLINE_SEC)
+        self.assertGreaterEqual(metno.REQUEST_INTERVAL, 0.25)
+        self.assertGreaterEqual(metno.MIN_REFETCH_SEC, 3 * 3600)
+        for p in self.places:
+            self.assertRegex(metno.request_url(p), r"lat=-?\d+(\.\d{1,4})?&lon=-?\d+(\.\d{1,4})?$")
+
+    def test_hourly_runs_ask_each_place_every_third_hour(self):
+        cache, total = {}, 0
+        for hour in range(24):
+            now = NOW + hour * 3600
+            stats = metno.fetch_all(PLACES, cache, lambda u, h: ok_get(u, h, now), lambda s: None,
+                                    lambda: now, log=lambda m: None)[1]
+            total += stats.requests
+        self.assertEqual(total, len(PLACES) * 8)
 
 
 class ReaderTest(unittest.TestCase):
@@ -484,7 +946,7 @@ class ReaderTest(unittest.TestCase):
 
     def test_stale_uses_forecast(self):
         r = self.at(35.69, 139.69, now=NOW + 3 * 3600)
-        self.assertEqual((r["weather"], r["cloud"], r["temp"]), (cv.CLOUDY, None, 4))
+        self.assertEqual((r["weather"], r["cloud"], r["temp"]), (cv.CLOUDY, None, 14))
         self.assertEqual([s[0] for s in r["forecast"]], [HOUR0 + h * 3600 for h in (4, 7, 10, 13)])
 
     def test_four_slots_until_expiry(self):

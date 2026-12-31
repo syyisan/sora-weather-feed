@@ -14,7 +14,7 @@
 import json
 import math
 
-from common import (Invalid, MAX_DISTANCE_KM, SOURCE_TEXT, SOURCE_URL, integer, number,
+from common import (Invalid, MAX_DISTANCE_KM, WIND_SOURCE_TEXT, WIND_SOURCE_URL, integer, number,
                     round_half_up, short)
 
 VERSION = 1
@@ -22,10 +22,10 @@ STEP_SEC = 3 * 3600
 KEEP_PAST_SEC = 3 * 3600     # 今より前は、これだけ点を残す
 HORIZON_SEC = 36 * 3600      # 今から先は、これだけ点を置く
 FREEZE_SEC = 3 * 3600        # ここまでは前の配信から変えない
-# 風を取る時に要る予報の長さ(時間)。今の時刻の切り捨てから、最後の点までを覆う。
-FORECAST_HOURS = (HORIZON_SEC + STEP_SEC) // 3600 + 3
-# 層の名前と、元の変数の高さ。l=低い雲(約1.5km)、h=高い雲(約7km)。
+# 層の名前と、元の値の高さ。l=低い雲(約1.5km)、h=高い雲(約7km)。
 LAYERS = (("l", "850hPa"), ("h", "400hPa"))
+# 上空の風が取れない時の、地上10mの風からの粗い近似: 層 → (速さの倍率, 北半球で右へ回す角度)
+SURFACE_GUESS = {"l": (1.8, 20), "h": (3.5, 40)}
 # 風速の区切り(m/s)。変える時は積み上げが続かないので、--reset-wind で作り直す。
 KNOTS = {"l": [0, 3, 8, 16, 32], "h": [0, 12, 24, 48, 72]}
 MAX_SPEED = 200
@@ -73,32 +73,48 @@ def add_segment(x, y, knots, a, b):
             y[k] += half * north * w
 
 
-def series(data):
-    """Open-Meteo の1地点の応答 → {層: {時刻: (風速, 方角)}}。どれかの層が空なら Invalid。"""
-    hourly = data.get("hourly") if isinstance(data, dict) else None
-    if not isinstance(hourly, dict) or not isinstance(hourly.get("time"), list):
-        raise Invalid("風の時刻がありません")
-    times = hourly["time"]
-    result = {}
-    for key, level in LAYERS:
-        speeds = hourly.get("wind_speed_" + level)
-        directions = hourly.get("wind_direction_" + level)
-        if not isinstance(speeds, list) or not isinstance(directions, list) \
-                or len(speeds) != len(times) or len(directions) != len(times):
-            raise Invalid("風の長さが合いません: " + level)
-        values = {}
-        for t, s, d in zip(times, speeds, directions):
-            if not isinstance(t, int) or t % STEP_SEC:
-                continue
-            try:
-                number(s, 0, MAX_SPEED, "風速")
-                number(d, 0, 360, "風向")
-            except Invalid:
-                continue
-            values[t] = (round_half_up(s), round_half_up(d) % 360)
-        if not values:
-            raise Invalid("風の値がありません: " + level)
-        result[key] = values
+def from_uv(u, v):
+    """流れる向きの成分(東, 北)→ (風速, 吹いてくる方角)。"""
+    return math.hypot(u, v), math.degrees(math.atan2(-u, -v)) % 360
+
+
+def series(points):
+    """1地点の {時刻: [u850, v850, u400, v400]} → {層: {時刻: (風速, 方角)}}。どれかが空なら Invalid。"""
+    result = {key: {} for key, _ in LAYERS}
+    for t, uv in points.items():
+        if t % STEP_SEC:
+            continue
+        for i, (key, _) in enumerate(LAYERS):
+            speed, direction = from_uv(uv[2 * i], uv[2 * i + 1])
+            number(speed, 0, MAX_SPEED, "風速")
+            result[key][t] = (round_half_up(speed), round_half_up(direction) % 360)
+    if not all(result.values()):
+        raise Invalid("風の値がありません")
+    return result
+
+
+def surface_series(hours, lat, previous=None, t0=0, keep_until=0):
+    """地上の風の予報(metno の記録の hours)から作る代わりの値。
+
+    previous(前の配信の地点)がある時、keep_until までは前の値をそのまま使う。
+    """
+    side = 1 if lat >= 0 else -1
+    result = {key: {} for key, _ in LAYERS}
+    for row in hours:
+        t, speed, direction = row[0], row[3], row[4]
+        if t % STEP_SEC:
+            continue
+        for key, _ in LAYERS:
+            factor, turn = SURFACE_GUESS[key]
+            result[key][t] = (min(round_half_up(speed * factor), MAX_SPEED),
+                              round_half_up(direction + turn * side) % 360)
+    if not all(result.values()):
+        raise Invalid("地上の風の値がありません")
+    if previous:
+        for key, _ in LAYERS:
+            for i, value in enumerate(zip(previous[key]["s"], previous[key]["d"])):
+                if t0 + i * STEP_SEC <= keep_until:
+                    result[key][t0 + i * STEP_SEC] = value
     return result
 
 
@@ -158,8 +174,8 @@ def advance(previous, places, fresh, now):
         "step": STEP_SEC,
         "t0": t0,
         "knots": KNOTS,
-        "src": SOURCE_TEXT,
-        "url": SOURCE_URL,
+        "src": WIND_SOURCE_TEXT,
+        "url": WIND_SOURCE_URL,
         "maxKm": MAX_DISTANCE_KM,
         "places": entries,
     }

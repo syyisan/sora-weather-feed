@@ -47,17 +47,30 @@ jobs:
       - name: 検査
         if: github.event_name != 'schedule'
         run: python3 -B -m unittest discover -s tests
+      # MET Norway の決まり(同じ要求を繰り返さない)を実行をまたいで守るための、応答の置き場。
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _cache
+          key: feed-cache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: feed-cache-
       - name: 天気を取って配信を作る
         id: feed
         env:
           BASE_URL: ${{ steps.pages.outputs.base_url }}
           FORCE: ${{ github.event_name == 'push' || inputs.force == true }}
           RESET_WIND: ${{ inputs.reset_wind == true }}
+          # 定期実行は、問い合わせの前に少し間をばらつかせる(MET Norway の決まり)
+          JITTER: ${{ github.event_name == 'schedule' && '90' || '0' }}
         run: |
-          args=(--places places.json --out _site --previous "$BASE_URL" --state-remote origin --min-age 2400)
+          args=(--places places.json --out _site --previous "$BASE_URL" --state-remote origin --min-age 2400 --cache _cache/feed.json.gz --jitter "$JITTER")
           if [ "$FORCE" = "true" ]; then args+=(--force); fi
           if [ "$RESET_WIND" = "true" ]; then args+=(--reset-wind); fi
           python3 -B tools/build_feed.py "${args[@]}"
+      - if: always() && hashFiles('_cache/feed.json.gz') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _cache
+          key: feed-cache-${{ github.run_id }}-${{ github.run_attempt }}
       - if: steps.feed.outputs.publish == 'true'
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:

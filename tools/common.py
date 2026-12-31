@@ -2,8 +2,18 @@
 
 import math
 
-SOURCE_TEXT = "Weather data by Open-Meteo.com (CC BY 4.0). Modified: converted to 9 weather types."
-SOURCE_URL = "https://open-meteo.com/"
+# 取りに行く時の名乗り(User-Agent)。設定はこの1行だけ。
+# このリポジトリを写して自分で動かす人は、必ず自分の物(アプリ名/版 と、連絡先が分かる URL)に変えること。
+# MET Norway の決まりで、他人の名乗りや架空の名乗りは永久に遮断される。
+USER_AGENT = "sora-weather-feed/2.0 github.com/syyisan/sora-weather-feed"
+
+# ワールドは src を画面に出す(160字まで、最初の1文は90字まで、英数字と記号だけ)。
+SOURCE_TEXT = ("Data from MET Norway (CC BY 4.0). Modified: converted to 9 weather types. "
+               "License: creativecommons.org/licenses/by/4.0. Upper winds: NOAA GFS.")
+SOURCE_URL = "https://api.met.no/"
+WIND_SOURCE_TEXT = ("Upper winds: NOAA GFS (public domain); fallback from MET Norway data (CC BY 4.0). "
+                    "Modified: accumulated for cloud motion.")
+WIND_SOURCE_URL = "https://registry.opendata.aws/noaa-gfs-bdp-pds/"
 MAX_DISTANCE_KM = 500        # これより遠い地点しか無い時、読む側は使わない。
 
 
