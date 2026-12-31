@@ -2,10 +2,10 @@ name: publish
 
 on:
   schedule:
-    # 毎時0分は混むので避ける。47分は17分が遅れた・抜けた時の予備。
+    # 毎時0分は混むので避ける。43分は13分が遅れた・抜けた時の予備。
     # 前の配信が新しければ何も取りに行かない(--min-age)。
-    - cron: "17 * * * *"
-    - cron: "47 * * * *"
+    - cron: "13 * * * *"
+    - cron: "43 * * * *"
   workflow_dispatch:
     inputs:
       force:
