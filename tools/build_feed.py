@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""各地点の天気(MET Norway)と上空の風(NOAA GFS)を取り、配信用の weather.json と wind.json を作る。
+"""各地点の天気(MET Norway)と風(NOAA GFS)を取り、配信用の weather.json と wind.json を作る。
 
 標準ライブラリだけで動く。取れなかった地点は前に配った値を残し、
 配れる物が足りない時は何も書かない(前の配信がそのまま残る)。
@@ -33,6 +33,7 @@ LOW_WIND_MAX_ELEVATION_M = 1200
 UPPER_WINDS = (("ls", "ld", "850hPa"), ("hs", "hd", "400hPa"))
 MAX_WIND_MS = wind.MAX_SPEED
 
+MET_WIND_FACTOR = 0.7        # MET の地上の風を代わりに使う時の倍率(実測に合わせた値)
 NOW_STEP_SEC = 900           # 「今」の値の時刻の刻み。前後の1時間の値から寄せる。
 MAX_PLACE_ERROR_KM = 10      # 応答の座標は、聞いた座標とほぼ同じになる
 FORECAST_SLOTS = 16          # 1時間ごと。読む側が 3時間おきに 4つ選ぶ。
@@ -83,7 +84,7 @@ def check_item(record, place):
         raise Invalid(label + ": 別の場所の応答です")
 
 
-def parse_location(record, place, now, upper=None):
+def parse_location(record, place, now, upper=None, surface=None):
     """MET の1地点の記録(metno.extract)を、天気の配信の1地点にする。使えなければ Invalid。"""
     label = place["id"]
     check_item(record, place)
@@ -109,7 +110,13 @@ def parse_location(record, place, now, upper=None):
     def between(column):
         return here[column] + (after[column] - here[column]) * f
 
-    turn = (after[metno.FROM] - here[metno.FROM] + 180) % 360 - 180  # 近い方へ回す
+    # 地上の風は GFS(陸の点)。MET の風は実測より強く出るので、GFS が無い時だけ、弱めて使う
+    ground = surface.at(label, t) if surface else None
+    if ground:
+        wind_speed, wind_from = wind.from_uv(*ground)
+    else:
+        turn = (after[metno.FROM] - here[metno.FROM] + 180) % 360 - 180  # 近い方へ回す
+        wind_speed, wind_from = between(metno.SPEED) * MET_WIND_FACTOR, here[metno.FROM] + turn * f
     entry = {
         "id": place["id"],
         "la": _short(place["lat"], 2),
@@ -119,8 +126,8 @@ def parse_location(record, place, now, upper=None):
         "c": _round_half_up(between(metno.CLOUD)),
         "p": _short(here[metno.PRECIP]),
         "tc": _short(between(metno.TEMP)),
-        "ws": _short(between(metno.SPEED)),
-        "wd": _round_half_up(here[metno.FROM] + turn * f) % 360,
+        "ws": _short(wind_speed),
+        "wd": _round_half_up(wind_from) % 360,
         "f0": after[metno.T],
         "fw": codes,
         "fc": temps,
@@ -397,13 +404,14 @@ def build(places, weather=ABSENT, wind_published=ABSENT, wind_state=ABSENT, now_
     cache = {} if cache is None else cache
     records, met = metno.fetch_all(places, cache, get, sleep, now_fn, log, jitter=jitter)
     upper = gfs.load(places, cache, now_fn(), gfs_get, log)
+    surface = gfs.load_surface(places, cache, now_fn(), gfs_get, log)
     now = now_fn()
     out.alert = met.alert
-    out.note = "MET 問い合わせ %d(304 %d、置き場 %d、失敗 %d)、GFS %s" % (
-        met.requests, met.not_modified, met.cached, met.failed,
-        time.strftime("%d日%H時の周期", time.gmtime(upper.cycle)) if upper else "なし")
+    cycle = lambda g: time.strftime("%d日%H時の周期", time.gmtime(g.cycle)) if g else "なし"
+    out.note = "MET 問い合わせ %d(304 %d、置き場 %d、失敗 %d)、GFS 上空 %s、地上 %s" % (
+        met.requests, met.not_modified, met.cached, met.failed, cycle(upper), cycle(surface))
 
-    fresh = parse_each(places, records, lambda item, place: parse_location(item, place, now, upper), log)
+    fresh = parse_each(places, records, lambda item, place: parse_location(item, place, now, upper, surface), log)
     entries, out.carried, out.missing = merge(places, fresh, previous, now)
     out.fresh = len(fresh)
     new_weather = None
@@ -448,7 +456,7 @@ INDEX_HTML = """<!doctype html>
 <title>sora-weather-feed</title>
 <p><a href="weather.json">weather.json</a> <a href="wind.json">wind.json</a></p>
 <p><a href="https://api.met.no/">Data from MET Norway</a>
-(<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>). Upper winds: NOAA GFS (public domain).
+(<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>). Winds: NOAA GFS (public domain).
 Modified: converted to 9 weather types; winds accumulated for cloud motion.</p>
 <p>Geomagnetic Kp: NOAA Space Weather Prediction Center (public domain).</p>
 """

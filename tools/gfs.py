@@ -1,7 +1,10 @@
-"""上空の風を NOAA の GFS(米国政府の公有)から取る。
+"""地上と上空の風を NOAA の GFS(米国政府の公有)から取る。
 
-AWS の公開の置き場(NOAA Open Data Dissemination)にある 1度格子の GRIB2 から、
-.idx を見て 850hPa(約1.5km)と 400hPa(約7km)の U・V の所だけを範囲指定で取る。
+AWS の公開の置き場(NOAA Open Data Dissemination)にある GRIB2 から、.idx を見て
+要る項目の所だけを範囲指定で取る。
+- 上空: 1度格子の 850hPa(約1.5km)と 400hPa(約7km)の U・V
+- 地上: 0.25度格子の 10m の U・V。海の点は風が強く出るので、まわりの4点のうち陸の点だけで寄せる
+  (アメダスと METAR の実測に一番近かった)
 GRIB2 の展開は標準ライブラリだけで行う(格子 3.0、値の詰め方 5.0・5.2・5.3)。
 
 1つの周期(6時間ごと)の値は変わらないので、地点の値を置き場(cache)に持ち、
@@ -26,21 +29,29 @@ MIN_AHEAD_SEC = 12 * 3600     # 今からこれだけ先まで無ければ、使
 PAST_SEC, AHEAD_SEC = 3 * 3600, 36 * 3600
 LEVELS = (850, 400)
 WANTED = tuple((name, level) for level in LEVELS for name in ("UGRD", "VGRD"))  # 置き場の並びもこの順
-NI, NJ = 360, 181
+NI, NJ = 360, 181             # 上空に使う 1度格子(経度の数, 緯度の数)
+SURFACE_GRID = (1440, 721)    # 地上に使う 0.25度格子
+SURFACE_AHEAD_SEC = 12 * 3600  # 地上の風は「今」だけに使う。取れない時の備えにこれだけ先まで持つ
+SURFACE_DEADLINE_SEC = 45
+SURFACE_WANTED = (("UGRD", "10 m above ground"), ("VGRD", "10 m above ground"))
+LAND_WANTED = ("LAND", "surface")
+# (分野, 分類, 項目, 面の種類) → 名前
+NAMES = {(0, 2, 2, 100): "UGRD", (0, 2, 3, 100): "VGRD", (0, 2, 2, 103): "UGRD", (0, 2, 3, 103): "VGRD",
+         (2, 0, 0, 1): "LAND"}
 DEADLINE_SEC = 90
 TIMEOUT_SEC = 20
 MAX_IDX_BYTES = 200_000
-MAX_RANGE_BYTES = 800_000
+MAX_RANGE_BYTES = 3_000_000
 
 
 class NotReady(Exception):
     """その周期のファイルは、まだ(もう)無い。"""
 
 
-def file_url(cycle, hour):
+def file_url(cycle, hour, resolution="1p00"):
     when = time.gmtime(cycle)
-    return "%s/gfs.%s/%02d/atmos/gfs.t%02dz.pgrb2.1p00.f%03d" % (
-        BASE_URL, time.strftime("%Y%m%d", when), when.tm_hour, when.tm_hour, hour)
+    return "%s/gfs.%s/%02d/atmos/gfs.t%02dz.pgrb2.%s.f%03d" % (
+        BASE_URL, time.strftime("%Y%m%d", when), when.tm_hour, when.tm_hour, resolution, hour)
 
 
 def http_get(url, limit, byte_range=None):
@@ -56,10 +67,10 @@ def http_get(url, limit, byte_range=None):
     return body
 
 
-def ranges(index):
+def ranges(index, items=None):
     """.idx の中身 → 要る所の (始め, 終わり) の一覧。隣り合う所はまとめる。"""
     rows = [line.split(":") for line in index.splitlines() if line]
-    found, wanted = [], {(name, "%d mb" % level) for name, level in WANTED}
+    found, wanted = [], set(items or [(name, "%d mb" % level) for name, level in WANTED])
     for i, row in enumerate(rows):
         if len(row) > 5 and (row[3], row[4]) in wanted:
             if i + 1 >= len(rows):
@@ -152,8 +163,13 @@ def _values(drs, data, count):
     return [(reference + x * scale) / shrink for x in raw]
 
 
-def messages(body):
-    """GRIB2 の並び → ((名前, hPa), 周期の時刻, 予報の時間, 値)の一覧。"""
+def messages(body, size=(NI, NJ)):
+    """GRIB2 の並び → ((名前, 高さ), 周期の時刻, 予報の時間, 値)の一覧。
+
+    size は格子の (経度の数, 緯度の数)。高さは上空が hPa、地上の風は 10(m)、陸の区別は 0。
+    """
+    ni, nj = size
+    step = 360_000_000 // ni
     result, start = [], 0
     try:
         while start < len(body):
@@ -173,18 +189,18 @@ def messages(body):
             count = struct.unpack(">I", grid[6:10])[0]
             corner = (struct.unpack(">II", grid[30:38]), struct.unpack(">II", grid[46:54]),
                       struct.unpack(">II", grid[63:71]), grid[71])
-            if struct.unpack(">H", grid[12:14])[0] != 0 or count != NI * NJ \
-                    or corner != ((NI, NJ), (90_000_000, 0), (1_000_000, 1_000_000), 0):
+            if struct.unpack(">H", grid[12:14])[0] != 0 or count != ni * nj \
+                    or corner != ((ni, nj), (90_000_000, 0), (step, step), 0):
                 raise Invalid("格子が想定と違います")
-            category, parameter = product[9], product[10]
-            if category != 2 or parameter not in (2, 3) or product[22] != 100 or product[17] != 1 \
-                    or sections[6][5] != 255:
+            surface = product[22]
+            name = NAMES.get((body[start + 6], product[9], product[10], surface))
+            if name is None or product[17] != 1 or sections[6][5] != 255:
                 raise Invalid("項目が想定と違います")
-            level = struct.unpack(">I", product[24:28])[0] // 100
+            level = struct.unpack(">I", product[24:28])[0]
+            level = level // 100 if surface == 100 else level if surface == 103 else 0
             forecast = struct.unpack(">I", product[18:22])[0]
             year = struct.unpack(">H", one[12:14])[0]
             cycle = calendar.timegm((year, one[14], one[15], one[16], one[17], one[18]))
-            name = "UGRD" if parameter == 2 else "VGRD"
             result.append(((name, level), cycle, forecast,
                            _values(sections[5], sections[7][5:], count)))
             start += total
@@ -195,46 +211,86 @@ def messages(body):
     return result
 
 
-def sample(values, lat, lon):
-    """1度格子(北から南、0度から東回り)の値を、場所へ直線で寄せる。"""
-    y, x = min(max(90.0 - lat, 0.0), NJ - 1.0), lon % 360.0
-    row, column = min(int(y), NJ - 2), int(x) % NI
+def corners(lat, lon, size=(NI, NJ)):
+    """格子(北から南、0度から東回り)の、場所を囲む4点の (番号, 重み)。"""
+    ni, nj = size
+    y = min(max((90.0 - lat) * ni / 360.0, 0.0), nj - 1.0)
+    x = (lon % 360.0) * ni / 360.0
+    row, column = min(int(y), nj - 2), int(x) % ni
     fy, fx = y - row, x - int(x)
-    east = (column + 1) % NI
-
-    def at(r, c):
-        return values[r * NI + c]
-
-    top = at(row, column) * (1 - fx) + at(row, east) * fx
-    bottom = at(row + 1, column) * (1 - fx) + at(row + 1, east) * fx
-    return top * (1 - fy) + bottom * fy
+    east = (column + 1) % ni
+    return [(row * ni + column, (1 - fy) * (1 - fx)), (row * ni + east, (1 - fy) * fx),
+            ((row + 1) * ni + column, fy * (1 - fx)), ((row + 1) * ni + east, fy * fx)]
 
 
-def fetch_step(cycle, hour, places, get):
-    """1つの時刻ぶん。id → [u850, v850, u400, v400](m/s)。"""
-    url = file_url(cycle, hour)
+def weighted(values, points):
+    return sum(values[i] * w for i, w in points)
+
+
+def sample(values, lat, lon):
+    """1度格子の値を、場所へ直線で寄せる。"""
+    return weighted(values, corners(lat, lon))
+
+
+def land_points(land, lat, lon):
+    """4点のうち陸の点だけの (番号, 重み)。陸が無ければ4点全部。"""
+    points = corners(lat, lon, SURFACE_GRID)
+    on = [(i, w + 1e-6) for i, w in points if land[i] >= 0.5]
+    total = sum(w for _, w in on)
+    return [(i, w / total) for i, w in on] if on else points
+
+
+def _index(url, get):
     try:
-        index = get(url + ".idx", MAX_IDX_BYTES).decode("ascii")
+        return get(url + ".idx", MAX_IDX_BYTES).decode("ascii")
     except urllib.error.HTTPError as e:
         e.close()
         if e.code in (403, 404):
             raise NotReady from e
         raise
+
+
+def _fields(url, items, size, cycle, hour, get):
+    """(名前, 高さ) → 値。items は .idx の (名前, 高さの字)。"""
     fields = {}
-    for start, end in ranges(index):
-        for key, got_cycle, got_hour, values in messages(get(url, MAX_RANGE_BYTES, (start, end))):
+    for start, end in ranges(_index(url, get), items):
+        for key, got_cycle, got_hour, values in messages(get(url, MAX_RANGE_BYTES, (start, end)), size):
             if (got_cycle, got_hour) != (cycle, hour):
                 raise Invalid("別の時刻の値です")
             fields[key] = values
+    return fields
+
+
+def _checked(uv):
+    if not all(math.isfinite(v) and abs(v) <= 200 for v in uv):
+        raise Invalid("風の値が範囲外です")
+    return [round(v, 2) for v in uv]
+
+
+def fetch_step(cycle, hour, places, get):
+    """上空の1つの時刻ぶん。id → [u850, v850, u400, v400](m/s)。"""
+    items = [(name, "%d mb" % level) for name, level in WANTED]
+    fields = _fields(file_url(cycle, hour), items, (NI, NJ), cycle, hour, get)
     if any(key not in fields for key in WANTED):
         raise Invalid("要る項目がそろいません")
-    result = {}
-    for p in places:
-        uv = [round(sample(fields[key], p["lat"], p["lon"]), 2) for key in WANTED]
-        if not all(math.isfinite(v) and abs(v) <= 200 for v in uv):
-            raise Invalid("風の値が範囲外です")
-        result[p["id"]] = uv
-    return result
+    return {p["id"]: _checked([sample(fields[key], p["lat"], p["lon"]) for key in WANTED]) for p in places}
+
+
+def fetch_surface_step(cycle, hour, places, cache, get):
+    """地上の1つの時刻ぶん。id → [u, v](m/s)。陸の点の選び方は cache に持ち、初めだけ取る。"""
+    land = cache.get("land") or {}
+    wanted = list(SURFACE_WANTED)
+    known = land.get("places") == _signature(places) and land.get("grid") == list(SURFACE_GRID)
+    if not known:
+        wanted.append(LAND_WANTED)
+    fields = _fields(file_url(cycle, hour, "0p25"), wanted, SURFACE_GRID, cycle, hour, get)
+    if any((name, 10) not in fields for name, _ in SURFACE_WANTED) or not (known or ("LAND", 0) in fields):
+        raise Invalid("要る項目がそろいません")
+    if not known:
+        land = cache["land"] = {"places": _signature(places), "grid": list(SURFACE_GRID), "points": {
+            p["id"]: land_points(fields["LAND", 0], p["lat"], p["lon"]) for p in places}}
+    return {p["id"]: _checked([weighted(fields[name, 10], land["points"][p["id"]])
+                               for name, _ in SURFACE_WANTED]) for p in places}
 
 
 def _signature(places):
@@ -242,7 +298,7 @@ def _signature(places):
 
 
 class Upper:
-    """取れた上空の風。times は時刻 → {id: [u850, v850, u400, v400]}。"""
+    """取れた風。times は時刻 → {id: 東と北の成分の並び}(上空は4つ、地上は2つ)。"""
 
     def __init__(self, cycle, times):
         self.cycle = cycle
@@ -265,12 +321,13 @@ class Upper:
         return [x + (y - x) * f for x, y in zip(a, b)]
 
 
-def load(places, cache, now, get=http_get, log=print, clock=time.monotonic):
-    """使える中で新しい周期の風(Upper)。無ければ None。cache は書き換える。"""
-    now = int(now)
-    needed = range((now - PAST_SEC) // STEP_SEC * STEP_SEC,
-                   -(-(now + AHEAD_SEC) // STEP_SEC) * STEP_SEC + 1, STEP_SEC)
-    saved = cache.get("gfs")
+def _latest(places, cache, name, needed, fetch, now, min_ahead, deadline, log, clock):
+    """使える中で新しい周期の風(Upper)。無ければ None。cache[name] を書き換える。
+
+    needed は要る時刻、fetch(周期, 予報の時間) はその時刻の {id: 値}。
+    取れない時は、前に取った周期が今から min_ahead 秒より先まで届くなら使う。
+    """
+    saved = cache.get(name)
     try:
         if saved["places"] != _signature(places) or saved["cycle"] % CYCLE_SEC:
             saved = None
@@ -290,22 +347,41 @@ def load(places, cache, now, get=http_get, log=print, clock=time.monotonic):
         missing = [h for h in ((t - cycle) // 3600 for t in needed if t >= cycle) if h not in steps]
         try:
             for hour in reversed(missing):  # 一番先の時刻が無ければ、周期がまだそろっていない
-                if clock() - start > DEADLINE_SEC:
+                if clock() - start > deadline:
                     raise Invalid("時間切れです")
-                steps[hour] = fetch_step(cycle, hour, places, get)
+                steps[hour] = fetch(cycle, hour)
         except NotReady:
             continue
         except Exception as e:
             log("GFS を取れません: %s: %s" % (type(e).__name__, e))
             break
         entry = {"cycle": cycle, "places": _signature(places), "steps": steps}
-        cache["gfs"] = entry
+        cache[name] = entry
         return upper(entry)
 
-    # 取れない時は、前に取った周期がまだ先まで届くなら使う
     if saved and saved["steps"] and now - saved["cycle"] <= MAX_CYCLE_AGE_SEC:
         result = upper(saved)
-        if result.until >= now + MIN_AHEAD_SEC:
+        if result.until >= now + min_ahead:
             log("前に取った GFS の周期を使います")
             return result
     return None
+
+
+def _times(first, last):
+    return range(first // STEP_SEC * STEP_SEC, -(-last // STEP_SEC) * STEP_SEC + 1, STEP_SEC)
+
+
+def load(places, cache, now, get=http_get, log=print, clock=time.monotonic):
+    """上空の風。"""
+    now = int(now)
+    return _latest(places, cache, "gfs", _times(now - PAST_SEC, now + AHEAD_SEC),
+                   lambda cycle, hour: fetch_step(cycle, hour, places, get),
+                   now, MIN_AHEAD_SEC, DEADLINE_SEC, log, clock)
+
+
+def load_surface(places, cache, now, get=http_get, log=print, clock=time.monotonic):
+    """地上の風。"""
+    now = int(now)
+    return _latest(places, cache, "gfs10", _times(now, now + SURFACE_AHEAD_SEC),
+                   lambda cycle, hour: fetch_surface_step(cycle, hour, places, cache, get),
+                   now, 0, SURFACE_DEADLINE_SEC, log, clock)

@@ -28,8 +28,11 @@ import convert as cv  # noqa: E402
 import gfs  # noqa: E402
 import metno  # noqa: E402
 import reader  # noqa: E402
+import wind  # noqa: E402
 
 MIHON = os.path.join(ROOT, "tests", "mihon")
+REAL_SURFACE_GRID = gfs.SURFACE_GRID
+gfs.SURFACE_GRID = (72, 37)  # 検査では粗い格子にする(本物は 100万点で、検査には重い)
 NOW = 1_800_000_000 - (1_800_000_000 % 3600) + 15 * 60  # 毎時15分
 HOUR0 = NOW - 15 * 60
 SAMPLE_NOW = calendar.timegm((2026, 12, 31, 23, 15, 0))  # 実物の見本を取った時刻
@@ -39,8 +42,9 @@ PLACES = [
     {"id": "sydney", "lat": -33.87, "lon": 151.21},
     {"id": "reykjavik", "lat": 64.15, "lon": -21.94},
 ]
-# 偽の GFS の風: (850hPa の速さ, 向き), (400hPa の速さ, 向き)
+# 偽の GFS の風: (850hPa の速さ, 向き), (400hPa の速さ, 向き)、地上の (速さ, 向き)
 UPPER = ((10.0, 200.0), (110.0, 251.0))
+GROUND = (4.0, 300.0)
 
 
 def iso(t):
@@ -91,7 +95,7 @@ def record(place=PLACES[0], now=NOW, **kw):
     return metno.extract(json.dumps(reply(place, now, **kw)).encode())
 
 
-def grib(cycle, hour, level, parameter, value):
+def grib(cycle, hour, level, parameter, value, size=(gfs.NI, gfs.NJ), surface=100, discipline=0, category=2):
     """全部の点が同じ値の GRIB2(詰め方 5.0、幅 0 ビット)。"""
     def section(number, length, fields):
         body = bytearray(length)
@@ -101,23 +105,34 @@ def grib(cycle, hour, level, parameter, value):
         return bytes(body)
 
     when = time.gmtime(cycle)
-    count = gfs.NI * gfs.NJ
+    ni, nj = size
+    count, step = ni * nj, 360_000_000 // ni
     body = (section(1, 21, [(12, ">HBBBBB", when[:6])]) +
-            section(3, 72, [(6, ">I", (count,)), (30, ">II", (gfs.NI, gfs.NJ)),
-                            (46, ">II", (90_000_000, 0)), (63, ">II", (1_000_000, 1_000_000))]) +
-            section(4, 34, [(9, ">BB", (2, parameter)), (17, ">B", (1,)), (18, ">I", (hour,)),
-                            (22, ">B", (100,)), (24, ">I", (level * 100,))]) +
+            section(3, 72, [(6, ">I", (count,)), (30, ">II", (ni, nj)),
+                            (46, ">II", (90_000_000, 0)), (63, ">II", (step, step))]) +
+            section(4, 34, [(9, ">BB", (category, parameter)), (17, ">B", (1,)), (18, ">I", (hour,)),
+                            (22, ">B", (surface,)),
+                            (24, ">I", (level * 100 if surface == 100 else level,))]) +
             section(5, 21, [(5, ">I", (count,)), (11, ">f", (value,))]) +
             section(6, 6, [(5, ">B", (255,))]) + section(7, 5, []) + b"7777")
-    return b"GRIB\0\0\0\2" + struct.pack(">Q", 16 + len(body)) + body
+    return b"GRIB\0\0" + bytes([discipline, 2]) + struct.pack(">Q", 16 + len(body)) + body
 
 
 class FakeGfs:
     """偽の置き場。newest より新しい周期は 404。down の時は通信の失敗。"""
 
-    def __init__(self, upper=UPPER, newest=None, down=False):
+    def __init__(self, upper=UPPER, newest=None, down=False, ground=GROUND, land=1.0):
         self.upper, self.newest, self.down = upper, newest, down
+        self.ground, self.land = ground, land
         self.urls = []
+
+    def ground_fields(self, cycle, hour):
+        speed, direction = self.ground
+        a = math.radians(direction)
+        size = gfs.SURFACE_GRID
+        return [("LAND", "surface", grib(cycle, hour, 0, 0, self.land, size, 1, 2, 0)),
+                ("UGRD", "10 m above ground", grib(cycle, hour, 10, 2, -speed * math.sin(a), size, 103)),
+                ("VGRD", "10 m above ground", grib(cycle, hour, 10, 3, -speed * math.cos(a), size, 103))]
 
     def fields(self, cycle, hour):
         out = []
@@ -139,10 +154,14 @@ class FakeGfs:
         if self.newest is not None and cycle > self.newest:
             raise http_error(404)
         items = []
-        for fname, level, data in self.fields(cycle, hour):
-            items.append((fname, "%d mb" % level, data))
-            if fname == "VGRD":
-                items.append(("ABSV", "%d mb" % level, b"x" * 9))  # 間の要らない項目
+        if ".0p25." in file:
+            for item in self.ground_fields(cycle, hour):
+                items += [item, ("TMP", "surface", b"x" * 9)]  # 間の要らない項目
+        else:
+            for fname, level, data in self.fields(cycle, hour):
+                items.append((fname, "%d mb" % level, data))
+                if fname == "VGRD":
+                    items.append(("ABSV", "%d mb" % level, b"x" * 9))  # 間の要らない項目
         if url.endswith(".idx"):
             lines, offset = [], 0
             for n, (fname, level, data) in enumerate(items, 1):
@@ -225,13 +244,23 @@ def upper_at(now=NOW, places=PLACES, **kw):
     return gfs.load(places, {}, now, FakeGfs(**kw), log=lambda m: None)
 
 
+def surface_at(now=NOW, places=PLACES, **kw):
+    return gfs.load_surface(places, {}, now, FakeGfs(**kw), log=lambda m: None)
+
+
 class ParseTest(unittest.TestCase):
+    def test_surface_wind(self):
+        e = bf.parse_location(record(), PLACES[0], NOW, None, surface_at())
+        self.assertEqual((e["ws"], e["wd"]), (4, 300))   # GFS の 10m 風
+        e = bf.parse_location(record(speed=10.0, direction=45), PLACES[0], NOW)
+        self.assertEqual((e["ws"], e["wd"]), (7, 45))    # GFS が無い時は MET の 0.7 倍
+
     def test_values(self):
         e = bf.parse_location(record(precip=8.0), PLACES[0], NOW, upper_at())
         self.assertEqual(e["w"], cv.HEAVY_RAIN)
         self.assertEqual(e["p"], 8)
         # 気温は 11.34℃ から1時間で 1℃ 上がるので、15分では 11.59
-        self.assertEqual((e["tc"], e["ws"], e["wd"], e["c"]), (11.6, 3.4, 0, 90))
+        self.assertEqual((e["tc"], e["ws"], e["wd"], e["c"]), (11.6, 2.4, 0, 90))
         self.assertEqual(e["f0"], HOUR0 + 3600)
         self.assertEqual(e["t"], NOW)
         self.assertEqual(len(e["fw"]), bf.FORECAST_SLOTS)
@@ -631,6 +660,41 @@ class GfsTest(unittest.TestCase):
         high = FakeGfs(upper=((500.0, 0.0), (500.0, 0.0)))
         self.assertIsNone(gfs.load(PLACES, {}, NOW, high, log=lambda m: None))
 
+    def test_surface_uses_land_points_only(self):
+        size = REAL_SURFACE_GRID
+        self.assertEqual(size, (1440, 721))
+        land = bytearray(size[0] * size[1])
+        points = [i for i, _ in gfs.corners(35.69, 139.69, size)]
+        land[points[0]] = land[points[2]] = 1
+        with mock.patch.object(gfs, "SURFACE_GRID", size):
+            chosen = gfs.land_points(land, 35.69, 139.69)
+            self.assertEqual([i for i, _ in chosen], [points[0], points[2]])
+            self.assertAlmostEqual(sum(w for _, w in chosen), 1.0)
+            sea = gfs.land_points(bytearray(size[0] * size[1]), 35.69, 139.69)
+            self.assertEqual([i for i, _ in sea], points)
+            date_line = [i % size[0] for i, _ in gfs.corners(0.1, -0.1, size)]
+            self.assertEqual(date_line, [1439, 0, 1439, 0])
+
+    def test_surface_fetches_land_once(self):
+        cache, get = {}, FakeGfs()
+        first = gfs.load_surface(PLACES, cache, NOW, get, log=lambda m: None)
+        self.assertEqual(wind.from_uv(*first.at("tokyo", NOW))[0].__round__(1), 4.0)
+        self.assertGreaterEqual(first.until, NOW + gfs.SURFACE_AHEAD_SEC)
+        self.assertEqual(len([u for u in get.urls if u.endswith(".idx")]), len(first.times))
+        self.assertIn("points", cache["land"])
+        asked = []
+
+        def spy(url, limit, byte_range=None):
+            data = get(url, limit, byte_range)
+            asked.append(data)
+            return data
+
+        gfs.load_surface(PLACES, cache, NOW + 6 * 3600, spy, log=lambda m: None)
+        self.assertFalse(any(b"GRIB" in d and d[6] == 2 for d in asked))   # 陸の区別は取り直さない
+        later = gfs.load_surface(PLACES, cache, NOW + 9 * 3600, FakeGfs(down=True), log=lambda m: None)
+        self.assertIsNotNone(later.at("tokyo", NOW + 9 * 3600))
+        self.assertIsNone(gfs.load_surface(PLACES, cache, NOW + 40 * 3600, FakeGfs(down=True), log=lambda m: None))
+
     def test_interpolates_between_steps(self):
         upper = gfs.Upper(0, {0: {"a": [0, 0, 10, 0]}, 10800: {"a": [6, 0, 10, 0]}})
         self.assertEqual(upper.at("a", 3600), [2, 0, 10, 0])
@@ -958,12 +1022,12 @@ class ReaderTest(unittest.TestCase):
 
     def test_wind(self):
         r = self.at(35.69, 139.69)
-        self.assertEqual((r["wind"], r["wind_low"], r["wind_high"]), ((3.4, 0), (10, 200), (110, 251)))
+        self.assertEqual((r["wind"], r["wind_low"], r["wind_high"]), ((4, 300), (10, 200), (110, 251)))
         feed = json.loads(json.dumps(self.feed))
         for key in ("ls", "ld", "hs", "hd"):
             del feed["places"][0][key]
         r = self.at(35.69, 139.69, feed=feed)
-        self.assertEqual((r["wind_low"], r["wind_high"]), ((3.4, 0), (3.4, 0)))
+        self.assertEqual((r["wind_low"], r["wind_high"]), ((4, 300), (4, 300)))
 
     def test_new_fields_are_ignored(self):
         feed = json.loads(json.dumps(self.feed))
