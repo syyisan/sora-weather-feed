@@ -12,6 +12,10 @@ on:
         description: "前の配信が新しくても取り直す"
         type: boolean
         default: false
+      reset_wind:
+        description: "風の積み上げを 0 から作り直す(雲の位置が変わる。こわれた時だけ)"
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths: ["places.json", "tools/**", "tests/**", ".github/workflows/publish.yml"]
@@ -32,6 +36,8 @@ jobs:
     outputs:
       publish: ${{ steps.feed.outputs.publish }}
       summary: ${{ steps.feed.outputs.summary }}
+      wind: ${{ steps.feed.outputs.wind }}
+      alert: ${{ steps.feed.outputs.alert }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,9 +52,11 @@ jobs:
         env:
           BASE_URL: ${{ steps.pages.outputs.base_url }}
           FORCE: ${{ github.event_name == 'push' || inputs.force == true }}
+          RESET_WIND: ${{ inputs.reset_wind == true }}
         run: |
-          args=(--places places.json --out _site --previous "$BASE_URL/weather.json" --min-age 2400)
+          args=(--places places.json --out _site --previous "$BASE_URL" --state-remote origin --min-age 2400)
           if [ "$FORCE" = "true" ]; then args+=(--force); fi
+          if [ "$RESET_WIND" = "true" ]; then args+=(--reset-wind); fi
           python3 -B tools/build_feed.py "${args[@]}"
       - if: steps.feed.outputs.publish == 'true'
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
@@ -70,9 +78,8 @@ jobs:
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
-  # 公開リポジトリは60日動きが無いと定期実行が止まる。30日間コミットが無ければ、
-  # その時の配信の記録を1行コミットする。いらなければこの job を消す。
-  record:
+  # 配れた後の後始末。書き込みの権限はこの job だけ。
+  save:
     needs: [build, deploy]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -80,6 +87,18 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: needs.build.outputs.wind == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: github-pages
+          path: _art
+      - name: 風の積み上げを専用の枝に残す
+        if: needs.build.outputs.wind == 'true'
+        run: |
+          tar -xf _art/artifact.tar -C _art ./wind.json
+          python3 -B tools/state.py save _art/wind.json
+      # 公開リポジトリは60日動きが無いと定期実行が止まる。30日間コミットが無ければ、
+      # その時の配信の記録を1行コミットする。いらなければこの step を消す。
       - name: 配信の記録
         env:
           SUMMARY: ${{ needs.build.outputs.summary }}
@@ -92,3 +111,8 @@ jobs:
           git add kiroku/saishin.txt
           git commit -m "配信の記録"
           git push
+      - name: 持ち主へ知らせる
+        if: needs.build.outputs.alert == 'true'
+        run: |
+          echo "::error::天気か風の続きを作れませんでした。前の物を配っています。build の記録を見てください"
+          exit 1

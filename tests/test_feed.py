@@ -34,9 +34,7 @@ def reply(place, now=NOW, **current):
     """Open-Meteo の1地点ぶんの応答の形をした物。"""
     cur = {"time": now - now % 900, "interval": 900, "temperature_2m": 11.34, "weather_code": 61,
            "cloud_cover": 90, "precipitation": 0.3, "snowfall": 0.0,
-           "wind_speed_10m": 3.44, "wind_direction_10m": 360,
-           "wind_speed_850hPa": 9.97, "wind_direction_850hPa": 200,
-           "wind_speed_300hPa": 110.0, "wind_direction_300hPa": 251}
+           "wind_speed_10m": 3.44, "wind_direction_10m": 360}
     cur.update(current)
     start = now - now % 3600
     n = bf.REQUEST_HOURS
@@ -48,6 +46,8 @@ def reply(place, now=NOW, **current):
             "weather_code": [3] * n,
             "temperature_2m": [i + 0.5 for i in range(n)],
             "precipitation": [0.0] * n, "snowfall": [0.0] * n,
+            "wind_speed_850hPa": [9.97] * n, "wind_direction_850hPa": [200] * n,
+            "wind_speed_400hPa": [110.0] * n, "wind_direction_400hPa": [251] * n,
         },
     }
 
@@ -69,12 +69,18 @@ def http_error(code, reason=""):
 
 def build(places=PLACES, previous=None, now=NOW, get=None, **kw):
     get = get or (lambda url, limit: ok_get(url, limit, now))
-    return bf.build(places, previous, now_fn=lambda: now, get=get,
+    if previous is not None:
+        kw.setdefault("weather", ("found", previous))
+    return bf.build(places, now_fn=lambda: now, get=get,
                     sleep=lambda s: None, log=lambda m: None, **kw)
 
 
+def raw_of(outcome):
+    return outcome.files["weather.json"]
+
+
 def feed_of(outcome):
-    return json.loads(outcome.raw)
+    return json.loads(raw_of(outcome))
 
 
 class ConvertTest(unittest.TestCase):
@@ -132,16 +138,26 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(kind(0.3, 0.19), cv.SNOW)    # 残り 0.03mm(15分)は、4倍すると 0.1 を超える
 
     def test_upper_wind(self):
+        def make(**change):
+            d = reply(PLACES[0])
+            for k, v in change.items():
+                d["hourly"][k] = [v] * len(d["hourly"]["time"])
+            return d
+
         e = bf.parse_location(reply(PLACES[0]), PLACES[0], NOW)
         self.assertEqual((e["ls"], e["ld"], e["hs"], e["hd"]), (10, 200, 110, 251))
-        high = reply(PLACES[0])
+        d = reply(PLACES[0])  # 毎時15分なら切り捨ての時刻、45分なら次の時刻の値を使う
+        d["hourly"]["wind_speed_400hPa"][:2] = [1, 2]
+        self.assertEqual(bf.parse_location(d, PLACES[0], NOW)["hs"], 1)
+        d["current"]["time"] = HOUR0 + 2700
+        self.assertEqual(bf.parse_location(d, PLACES[0], NOW)["hs"], 2)
+        high = make()
         high["elevation"] = 3627
         e = bf.parse_location(high, PLACES[0], NOW)
         self.assertNotIn("ls", e)
         self.assertEqual(e["hs"], 110)
         for bad in (None, 500, "x"):
-            d = reply(PLACES[0], wind_speed_300hPa=bad)
-            e = bf.parse_location(d, PLACES[0], NOW)
+            e = bf.parse_location(make(wind_speed_400hPa=bad), PLACES[0], NOW)
             self.assertNotIn("hs", e)
             self.assertNotIn("hd", e)
             bf.check_entry(e)
@@ -194,7 +210,7 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(q["timeformat"], ["unixtime"])
 
     def test_one_broken_place_keeps_previous_value(self):
-        before = build(now=NOW - 3600).raw
+        before = raw_of(build(now=NOW - 3600))
 
         def get(url, limit):
             data = json.loads(ok_get(url, limit))
@@ -244,18 +260,18 @@ class BuildTest(unittest.TestCase):
             raise urllib.error.URLError("down")
 
         for age, want in ((3600, "skip"), (4 * 3600, "fail")):
-            out = build(previous=build(now=NOW - age).raw, get=down)
-            self.assertEqual((out.status, out.raw), (want, None))
+            out = build(previous=raw_of(build(now=NOW - age)), get=down)
+            self.assertEqual((out.status, out.files), (want, {}))
         self.assertEqual(build(get=down).status, "fail")
 
     def test_broken_body(self):
         for body in (b"", b"<html>", b'{"error":true}', b"[]", b"[1,2,3]", b'[{"current":{}}]'):
             with self.subTest(body=body):
                 out = build(get=lambda url, limit: body)
-                self.assertEqual((out.status, out.raw), ("fail", None))
+                self.assertEqual((out.status, out.files), ("fail", {}))
 
     def test_old_values_are_dropped(self):
-        before = build(now=NOW - bf.MAX_AGE_SEC - 60).raw
+        before = raw_of(build(now=NOW - bf.MAX_AGE_SEC - 60))
 
         def get(url, limit):
             data = json.loads(ok_get(url, limit))
@@ -266,7 +282,7 @@ class BuildTest(unittest.TestCase):
         self.assertEqual((out.carried, out.missing), (0, 1))
 
     def test_moved_place_is_not_carried(self):
-        before = build(now=NOW - 3600).raw
+        before = raw_of(build(now=NOW - 3600))
         moved = [dict(PLACES[0], lat=34.0)] + PLACES[1:]
 
         def get(url, limit):
@@ -287,7 +303,7 @@ class BuildTest(unittest.TestCase):
         self.assertNotIn("tokyo", bf.parse_previous(json.dumps(bad_entry), lambda m: None)["places"])
 
     def test_skip_when_fresh(self):
-        before = build(now=NOW - 600).raw
+        before = raw_of(build(now=NOW - 600))
 
         def never(url, limit):
             raise AssertionError("取りに行った")
@@ -353,10 +369,10 @@ class BuildTest(unittest.TestCase):
                     self.assertEqual(bf.main(args), 1)
                 self.assertFalse(os.path.exists(out))
                 real = bf.build
-                with mock.patch.object(bf, "build", lambda *a, **k: real(
-                        a[0], a[1], now_fn=lambda: NOW, get=ok_get, log=lambda m: None)):
+                with mock.patch.object(bf, "build", lambda places, **k: real(
+                        places, now_fn=lambda: NOW, get=ok_get, log=lambda m: None, **k)):
                     self.assertEqual(bf.main(args), 0)
-            self.assertEqual(sorted(os.listdir(out)), ["index.html", "weather.json"])
+            self.assertEqual(sorted(os.listdir(out)), ["index.html", "weather.json", "wind.json"])
             with open(output, encoding="utf-8") as f:
                 text = f.read()
             self.assertIn("publish=false", text)
@@ -374,18 +390,29 @@ class PreviousTest(unittest.TestCase):
     def test_read_over_http(self):
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "weather.json"), "wb") as f:
-                f.write(build().raw)
+                f.write(raw_of(build()))
             handler = functools.partial(QuietHandler, directory=d)
             with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
                 threading.Thread(target=server.serve_forever, daemon=True).start()
                 base = "http://127.0.0.1:%d/" % server.server_port
                 try:
-                    found = bf.read_previous(base + "weather.json", lambda m: None)
-                    missing = bf.read_previous(base + "none.json", lambda m: None)
+                    found = bf.read_source(base + "weather.json", lambda m: None)
+                    missing = bf.read_source(base + "none.json", lambda m: None)
                 finally:
                     server.shutdown()
-        self.assertEqual(len(bf.parse_previous(found, lambda m: None)["places"]), 3)
-        self.assertIsNone(missing)
+        self.assertEqual(found[0], "found")
+        self.assertEqual(len(bf.parse_previous(found[1], lambda m: None)["places"]), 3)
+        self.assertEqual(missing, ("absent", None))
+
+    def test_unreachable_is_not_absent(self):
+        with mock.patch.object(bf, "http_get", side_effect=http_error(503)):
+            self.assertEqual(bf.read_source("https://x.invalid/a", lambda m: None), ("error", None))
+        with mock.patch.object(bf, "http_get", side_effect=urllib.error.URLError("down")):
+            self.assertEqual(bf.read_source("https://x.invalid/a", lambda m: None), ("error", None))
+        with mock.patch.object(bf, "http_get", side_effect=http_error(404)):
+            self.assertEqual(bf.read_source("https://x.invalid/a", lambda m: None), ("absent", None))
+        self.assertEqual(bf.read_source("", lambda m: None), ("absent", None))
+        self.assertEqual(bf.read_source(os.path.join(ROOT, "none.json"), lambda m: None), ("absent", None))
 
 
 class PlacesTest(unittest.TestCase):
