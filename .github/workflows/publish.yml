@@ -1,0 +1,94 @@
+name: publish
+
+on:
+  schedule:
+    # 毎時0分は混むので避ける。47分は17分が遅れた・抜けた時の予備。
+    # 前の配信が新しければ何も取りに行かない(--min-age)。
+    - cron: "17 * * * *"
+    - cron: "47 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "前の配信が新しくても取り直す"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ["places.json", "tools/**", "tests/**", ".github/workflows/publish.yml"]
+
+permissions: {}
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      publish: ${{ steps.feed.outputs.publish }}
+      summary: ${{ steps.feed.outputs.summary }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - name: 検査
+        if: github.event_name != 'schedule'
+        run: python3 -B -m unittest discover -s tests
+      - name: 天気を取って配信を作る
+        id: feed
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+          FORCE: ${{ github.event_name == 'push' || inputs.force == true }}
+        run: |
+          args=(--places places.json --out _site --previous "$BASE_URL/weather.json" --min-age 2400)
+          if [ "$FORCE" = "true" ]; then args+=(--force); fi
+          python3 -B tools/build_feed.py "${args[@]}"
+      - if: steps.feed.outputs.publish == 'true'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  # 公開リポジトリは60日動きが無いと定期実行が止まる。30日間コミットが無ければ、
+  # その時の配信の記録を1行コミットする。いらなければこの job を消す。
+  record:
+    needs: [build, deploy]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 配信の記録
+        env:
+          SUMMARY: ${{ needs.build.outputs.summary }}
+        run: |
+          if (( $(date +%s) - $(git log -1 --format=%ct) < 30 * 86400 )); then exit 0; fi
+          mkdir -p kiroku
+          printf '%s\n' "$SUMMARY" > kiroku/saishin.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add kiroku/saishin.txt
+          git commit -m "配信の記録"
+          git push
