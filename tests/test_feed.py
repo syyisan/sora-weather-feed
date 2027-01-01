@@ -268,6 +268,26 @@ class ParseTest(unittest.TestCase):
         self.assertEqual((e["ls"], e["ld"], e["hs"], e["hd"]), (10, 200, 110, 251))
         bf.check_entry(e)
 
+    def test_forecast_precipitation(self):
+        r = record(symbol="snow", precip=0.3)
+        amounts = {1: 2.0, 2: 1.9, 3: 12.34, 16: 0.4, 17: 9.9}
+        for i, mm in amounts.items():
+            r["hours"][i][metno.SYMBOL], r["hours"][i][metno.PRECIP] = "snow", mm
+        e = bf.parse_location(r, PLACES[0], NOW)
+        self.assertEqual(len(e["fp"]), bf.FORECAST_SLOTS)
+        # fw[0] と同じ時刻(f0)から。17 時間後(枠の外)は入らない。小数1桁
+        self.assertEqual(e["fp"], [2, 1.9, 12.3] + [0] * 12 + [0.4])
+        self.assertEqual((e["fw"][0], e["fw"][15], e["p"]), (cv.SNOW, cv.SNOW, 0.3))
+        bf.check_entry(e)
+
+    def test_forecast_precipitation_check(self):
+        e = bf.parse_location(record(), PLACES[0], NOW)
+        bf.check_entry({k: v for k, v in e.items() if k != "fp"})   # 前の配信には無い
+        for bad in ([0] * 15, [0] * 17, [0] * 15 + [-1], [0] * 15 + ["0"], [0] * 15 + [None],
+                    [0] * 15 + [float("nan")], None, 0):
+            with self.assertRaises(bf.Invalid, msg=repr(bad)):
+                bf.check_entry(dict(e, fp=bad))
+
     def test_time_steps_and_direction_across_north(self):
         r = record()
         r["hours"][0][metno.FROM], r["hours"][1][metno.FROM] = 350, 30
@@ -732,12 +752,12 @@ class BuildTest(unittest.TestCase):
         self.assertFalse(out.alert)
 
     def test_shape_is_unchanged(self):
-        """公開中のワールドが読む形。項目を増やしたり減らしたりしない。"""
+        """公開中のワールドが読む形。今ある項目は減らさない・変えない(fp は後から足した欄)。"""
         out = build()
         f = feed_of(out)
         self.assertEqual(set(f), {"v", "made", "src", "url", "maxKm", "maxAge", "places"})
         self.assertEqual(set(f["places"][0]), {"id", "la", "lo", "t", "w", "c", "p", "tc", "ws", "wd",
-                                               "ls", "ld", "hs", "hd", "f0", "fw", "fc"})
+                                               "ls", "ld", "hs", "hd", "f0", "fw", "fc", "fp"})
         w = json.loads(out.files["wind.json"])
         self.assertEqual(set(w), {"v", "made", "gen", "step", "t0", "knots", "src", "url", "maxKm", "places"})
         self.assertEqual(set(w["places"][0]), {"id", "la", "lo", "b", "l", "h"})

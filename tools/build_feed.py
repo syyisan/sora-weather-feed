@@ -98,12 +98,13 @@ def parse_location(record, place, now, upper=None, surface=None):
     if weather == convert.UNKNOWN:
         raise Invalid(label + ": 知らない天気の記号です: %r" % (here[metno.SYMBOL],))
 
-    codes, temps = [], []
+    codes, temps, rains = [], [], []
     for n, row in enumerate(hours[i + 1:i + 1 + FORECAST_SLOTS], 1):
         if row[metno.T] != here[metno.T] + n * 3600:
             raise Invalid(label + ": 予報の時刻が1時間おきではありません")
         codes.append(convert.classify(row[metno.SYMBOL], row[metno.PRECIP]))
         temps.append(_round_half_up(_number(row[metno.TEMP], -100, 70, label + " 予報の気温")))
+        rains.append(_short(row[metno.PRECIP]))
 
     f = (t - here[metno.T]) / 3600
 
@@ -131,6 +132,7 @@ def parse_location(record, place, now, upper=None, surface=None):
         "f0": after[metno.T],
         "fw": codes,
         "fc": temps,
+        "fp": rains,
     }
     uv = upper.at(label, t) if upper else None
     if uv:  # 上空の風が無くても、地点は捨てない(読む側は地上の風で代える)
@@ -236,6 +238,11 @@ def check_entry(e):
         _integer(w, 0, convert.SNOW, label + " fw")
     for c in fc:
         _integer(c, -100, 70, label + " fc")
+    if "fp" in e:  # 後で足した欄。引き継ぐ前の配信には無いことがある
+        if not isinstance(e["fp"], list) or len(e["fp"]) != FORECAST_SLOTS:
+            raise Invalid(label + ": 予報の降水の数が違います")
+        for a in e["fp"]:
+            _number(a, 0, 10000, label + " fp")
 
 
 def parse_previous(raw, log=print):

@@ -85,7 +85,7 @@ MET の `symbol_code`(末尾の `_day` `_night` `_polartwilight` は区別しま
 - `ws` `wd` 地上10mの風の速さ(m/s)と向き、`ls` `ld` 上空約1.5km、`hs` `hd` 上空約7km
 - **風向は「吹いてくる方角」**(0=北、90=東)。物が流れる向きはその反対です
 - `kp`(無い事があります): 地磁気の Kp 指数。`t0` 最初の枠の時刻、`step` 3時間、`k` 24個(1日前から2日先。-1 は値なし)。[NOAA SWPC](https://www.swpc.noaa.gov/) の実測と予報(公有)。オーロラの見え方に使います
-- `f0` 予報の最初の時刻。`fw`(天候) `fc`(気温)は `f0` から1時間おきに16個
+- `f0` 予報の最初の時刻。`fw`(天候) `fc`(気温) `fp`(降水の強さ、mm/時)は `f0` から1時間おきに16個。`fp` は雪も水にした量(予報の枠で雪と大雪を分けるため。無い地点もある)
 - 上空の風は無い事があります(高い土地の `ls` `ld`、GFS が取れない時の4つ。読む側は下の高さの風で代えます)。項目は今後も足す事があるので、**知らない項目は無視**してください。意味が変わる時だけ `v` を上げます
 
 `wind.json`
@@ -119,6 +119,6 @@ That one line is the only setting. Edit `places.json` to change places.
 
 **When GFS is unavailable:** the last fetched cycle is used, then the forecast already in `wind.json`; when less than 12 hours of it remain, `wind.json` continues from a rough estimate based on 10 m winds (and the run is marked failed). `weather.json` then omits `ls`/`ld`/`hs`/`hd`.
 
-**Values:** times are Unix seconds (UTC). `w`: 0 unknown, 1 sunny, 2 partly cloudy, 3 cloudy, 4 fog, 5 light rain, 6 heavy rain, 7 thunderstorm, 8 sleet, 9 snow. `c` cloud %, `p` mm/h, `tc` °C. Wind in m/s: `ws`/`wd` 10 m, `ls`/`ld` ~1.5 km, `hs`/`hd` ~7 km (upper winds may be missing). **Wind direction is where the wind comes from** (0 = north, 90 = east). `kp` (optional): geomagnetic Kp index from NOAA SWPC (public domain), `t0`, `step` 3 h, `k` 24 values from 1 day back to 2 days ahead (-1 = none). `fw`/`fc`: 16 hourly forecasts starting at `f0`. Ignore unknown keys; `v` changes only on breaking changes.
+**Values:** times are Unix seconds (UTC). `w`: 0 unknown, 1 sunny, 2 partly cloudy, 3 cloudy, 4 fog, 5 light rain, 6 heavy rain, 7 thunderstorm, 8 sleet, 9 snow. `c` cloud %, `p` mm/h, `tc` °C. Wind in m/s: `ws`/`wd` 10 m, `ls`/`ld` ~1.5 km, `hs`/`hd` ~7 km (upper winds may be missing). **Wind direction is where the wind comes from** (0 = north, 90 = east). `kp` (optional): geomagnetic Kp index from NOAA SWPC (public domain), `t0`, `step` 3 h, `k` 24 values from 1 day back to 2 days ahead (-1 = none). `fw`/`fc`/`fp`: 16 hourly forecasts starting at `f0` (weather, °C, precipitation in mm/h; snow is counted as water). `fp` may be missing. Ignore unknown keys; `v` changes only on breaking changes.
 
 **wind.json:** every reader gets the same cloud position, and values up to about 3 hours ahead never change between files, so clouds do not jump. The accumulation continues from the published file or the `wind-state` branch (rewritten by the workflow; **do not delete it**). If neither can be read, it is not rebuilt from zero; use **Run workflow → reset_wind** only if it is broken for good. Cloud speed per wind speed is chosen by the reader; see `tools/reader.py`.
