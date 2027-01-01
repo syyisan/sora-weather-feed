@@ -21,6 +21,7 @@ import gfs
 import metno
 
 import convert
+import ovation
 import state
 import wind
 from common import (Invalid, MAX_DISTANCE_KM, SOURCE_TEXT, SOURCE_URL, USER_AGENT, integer as _integer,
@@ -47,6 +48,11 @@ MAX_PREVIOUS_BYTES = 1_000_000
 KP_URL = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json"
 KP_STEP = 3 * 3600
 KP_PAST, KP_SLOTS = 8, 24    # 今の1日前から2日先まで
+
+# オーロラの分布の短時間予報(OVATION)。NOAA SWPC の物は米国政府の公有。
+OVATION_URL = "https://services.swpc.noaa.gov/json/ovation_aurora_latest.json"
+MAX_OVATION_BYTES = 3_000_000      # 今は約0.9MB
+OVATION_SECONDS = 60               # 取り終えるまでの全体の時間切れ
 
 _ID_PATTERN = re.compile(r"[a-z0-9_]{1,32}")
 
@@ -161,6 +167,24 @@ def http_get(url, limit):
     return body
 
 
+def http_get_within(url, limit, seconds=OVATION_SECONDS, opener=urllib.request.urlopen, clock=time.monotonic):
+    """http_get と同じだが、少しずつ送られ続けても、全体の時間で打ち切る。"""
+    end = clock() + seconds
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    parts, size = [], 0
+    with opener(req, timeout=30) as res:
+        while True:
+            chunk = res.read1(65536)
+            if not chunk:
+                return b"".join(parts)
+            parts.append(chunk)
+            size += len(chunk)
+            if size > limit:
+                raise Invalid("応答が大きすぎます")
+            if clock() > end:
+                raise Invalid("時間切れです")
+
+
 def parse_each(places, items, parse, log):
     """id → parse(応答, 地点)。こわれた地点があっても全体を止めない。"""
     result = {}
@@ -211,6 +235,17 @@ def fetch_kp(kp_get, previous, now, log):
     if old and old["t0"] <= now < old["t0"] + old["step"] * len(old["k"]):
         return old
     return None
+
+
+def fetch_ovation(ovation_get, now, log):
+    """今回の OVATION を縮めた物。取れない・おかしい・古い時は None(項目を出さない)。"""
+    if ovation_get is None:
+        return None
+    try:
+        return ovation.parse(ovation_get(OVATION_URL, MAX_OVATION_BYTES), now)
+    except Exception as e:  # 天気は OVATION が無くても配る。
+        log("OVATION を使えません: %s: %s" % (type(e).__name__, e))
+        return None
 
 
 # ---- 配信の組み立て ----
@@ -294,7 +329,7 @@ def merge(places, fresh, previous, now):
     return entries, carried, missing
 
 
-def make_feed(entries, now, kp=None):
+def make_feed(entries, now, kp=None, au=None):
     feed = {
         "v": FORMAT_VERSION,
         "made": int(now),
@@ -306,6 +341,8 @@ def make_feed(entries, now, kp=None):
     }
     if kp:
         feed["kp"] = kp
+    if au:
+        feed["au"] = au
     return feed
 
 
@@ -315,6 +352,8 @@ def encode_feed(feed):
         check_entry(e)
     if "kp" in feed:
         check_kp(feed["kp"])
+    if "au" in feed:
+        ovation.check(feed["au"])
     raw = json.dumps(feed, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
     if len(raw) > MAX_FEED_BYTES:
         raise Invalid("配信が大きすぎます: %d バイト" % len(raw))
@@ -400,7 +439,7 @@ def build_wind(out, places, records, upper, cache, state_source, published_sourc
 def build(places, weather=ABSENT, wind_published=ABSENT, wind_state=ABSENT, now_fn=time.time,
           get=metno.http_get, sleep=time.sleep, min_age=0, force=False, reset_wind=False, log=print,
           gfs_get=gfs.http_get, cache=None, jitter=0,
-          kp_get=None):
+          kp_get=None, ovation_get=None):
     """weather, wind_published, wind_state は前の物の (status, raw)。cache は取得の置き場(書き換える)。"""
     status, weather_raw = weather
     previous = parse_previous(weather_raw, log) if status == "found" else None
@@ -426,7 +465,8 @@ def build(places, weather=ABSENT, wind_published=ABSENT, wind_state=ABSENT, now_
     out.fresh = len(fresh)
     new_weather = None
     if fresh and len(entries) >= len(places) * MIN_USABLE_RATIO:
-        new_weather = encode_feed(make_feed(entries, now, fetch_kp(kp_get, previous, now, log)))
+        new_weather = encode_feed(make_feed(entries, now, fetch_kp(kp_get, previous, now, log),
+                                            fetch_ovation(ovation_get, now, log)))
     else:
         log("配れる地点が足りません(今回 %d、引き継ぎ %d、欠け %d)。前の天気を残します"
             % (out.fresh, out.carried, out.missing))
@@ -468,7 +508,8 @@ INDEX_HTML = """<!doctype html>
 <p><a href="https://api.met.no/">Data from MET Norway</a>
 (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>). Winds: NOAA GFS (public domain) and MET Norway.
 Modified: converted to 9 weather types; winds accumulated for cloud motion.</p>
-<p>Geomagnetic Kp: NOAA Space Weather Prediction Center (public domain).</p>
+<p>Geomagnetic Kp and aurora forecast (OVATION): NOAA Space Weather Prediction Center (public domain).
+Modified: the aurora map is reduced to a band shape in 24 magnetic longitudes per hemisphere.</p>
 """
 
 
@@ -529,7 +570,8 @@ def main(argv=None):
         weather=read_source(base + "/weather.json" if base else ""),
         wind_published=read_source(base + "/wind.json" if base else ""),
         wind_state=state.load(args.state_remote) if args.state_remote else ABSENT,
-        min_age=args.min_age, force=args.force, reset_wind=args.reset_wind, kp_get=http_get)
+        min_age=args.min_age, force=args.force, reset_wind=args.reset_wind, kp_get=http_get,
+        ovation_get=http_get_within)
 
     if args.cache:  # 配れなくても、取った物と控える時刻は残す
         metno.save_cache(args.cache, cache)
