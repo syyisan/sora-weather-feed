@@ -433,6 +433,24 @@ class SeriesTest(unittest.TestCase):
                 wind.series(bad)
 
 
+class AddedPlacesTest(unittest.TestCase):
+    def test_appending_places_does_not_move_the_others(self):
+        places = bf.load_places(os.path.join(ROOT, "places.json"))
+        previous, a = publish(None, NOW, places=places[:360])
+        _, without = publish(previous, NOW + H, places=places[:360])
+        _, added = publish(previous, NOW + H, places=places)
+        without, added_doc = json.loads(without), json.loads(added)
+        self.assertEqual(added_doc["places"][:360], without["places"])
+        self.assertEqual([e["id"] for e in added_doc["places"][360:]], [p["id"] for p in places[360:]])
+        self.assertEqual({e["b"] for e in added_doc["places"][360:]}, {NOW + H})
+        doc = json.loads(a)
+        for p in (places[0], places[200], places[359]):  # 札幌と、後の方の地点
+            for t in (NOW + H, NOW + H + PROMISE_SEC):
+                old, new = reader.wind_position(doc, p["lat"], p["lon"], t), position(added, p, t)
+                self.assertEqual(old["key"], new["key"])
+                self.assertLess(gap_m(old, new), TOLERANCE_M)
+
+
 class SizeTest(unittest.TestCase):
     def test_all_places(self):
         places = bf.load_places(os.path.join(ROOT, "places.json"))

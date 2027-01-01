@@ -1,6 +1,6 @@
 # sora-weather-feed
 
-世界の360地点の天気と風を1時間ごとにまとめ、GitHub Pages で2つの JSON として配る見本です。`weather.json`(天気、約148KB、圧縮で約32KB)と `wind.json`(雲を流すための風、約130〜200KB、圧縮で約40KB)。VRChat ワールドの String Loading で読める大きさです。Python の標準ライブラリと GitHub 公式の Actions だけで動きます。
+世界の362地点の天気と風を1時間ごとにまとめ、GitHub Pages で2つの JSON として配る見本です。`weather.json`(天気、約148KB、圧縮で約32KB)と `wind.json`(雲を流すための風、約130〜200KB、圧縮で約40KB)。VRChat ワールドの String Loading で読める大きさです。Python の標準ライブラリと GitHub 公式の Actions だけで動きます。
 
 地点は、陸の面積の約91%(南極を除くと約95%)がどれかの地点から 500km 以内になるように置いています。残るのは主に南極の内陸と、遠い島や細い半島です。
 
@@ -42,7 +42,7 @@
 - 名乗り(User-Agent)を付け、緯度経度は小数4桁まで、gzip、転送に従います
 - 同じ地点は **3時間に1回まで**(北欧以外の決まりに全地点を合わせています。`Expires` がもっと後ならそこまで)。次は `If-Modified-Since` を付けます。実行をまたいで守るため、応答を `actions/cache` に持ちます
 - 1件ずつ順に、毎秒4回まで(全体の上限は、写した物全部ではなく名乗りごとに毎秒20回)
-- 1時間ごとに動かすと、360地点で1日約2,900回まで(置き場が無い実行は360回、前の取得から3時間たつまでは0回)。1回の実行で問い合わせるのは330秒までで、残った地点は次の回に聞きます。定期実行は、問い合わせの前に0〜90秒の間を置きます
+- 1時間ごとに動かすと、362地点で1日約2,900回まで(置き場が無い実行は362回、前の取得から3時間たつまでは0回)。1回の実行で問い合わせるのは330秒までで、残った地点は次の回に聞きます。定期実行は、問い合わせの前に0〜90秒の間を置きます
 - 429 が返ったら止めて1時間(403 は6時間)控えます。5xx と通信の失敗は1回だけやり直し、5地点続いたらその回はやめます。203(廃止予定)は知らせます
 - 取れない地点は、置き場の予報(最後に確かめてから6時間まで)、その後は前に配った値(6時間まで)を使います
 
@@ -107,7 +107,7 @@ MET の `symbol_code`(末尾の `_day` `_night` `_polartwilight` は区別しま
 
 # sora-weather-feed (English)
 
-A sample that publishes the weather and winds of 360 places as two small JSON files on GitHub Pages, updated hourly: `weather.json` (about 148 KB, 32 KB compressed) and `wind.json` (130–200 KB, 40 KB compressed; accumulated wind travel for moving clouds). About 91% of the land area (95% without Antarctica) is within 500 km of a place. Small enough for VRChat String Loading. Python standard library and official GitHub Actions only.
+A sample that publishes the weather and winds of 362 places as two small JSON files on GitHub Pages, updated hourly: `weather.json` (about 148 KB, 32 KB compressed) and `wind.json` (130–200 KB, 40 KB compressed; accumulated wind travel for moving clouds). About 91% of the land area (95% without Antarctica) is within 500 km of a place. Small enough for VRChat String Loading. Python standard library and official GitHub Actions only.
 
 Weather comes from **[MET Norway](https://api.met.no/) Locationforecast 2.0** (CC BY 4.0), upper winds from **NOAA GFS** (US public domain). Both allow commercial use under the terms below.
 
@@ -121,7 +121,7 @@ That one line is the only setting. Edit `places.json` to change places (`alt`, m
 
 **Terms and credit:** show `Data from MET Norway` with a link to [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), say the data is converted to 9 weather types (and interpolated to the current time), and credit `NOAA GFS` for winds. `src` in `weather.json` carries this text. Do not imply endorsement by MET Norway or NOAA, and do not use the name or logo of Yr.
 
-**Requests** (`tools/metno.py`): identified User-Agent, at most 4 decimals, gzip, redirects; each place at most **once per 3 hours** (and never before `Expires`), then with `If-Modified-Since`; responses are kept between runs with `actions/cache`. Sequential, at most 4 per second. Hourly runs make at most about 2,900 MET requests a day for 360 places (the limit is 20 per second per application, across all installations). One run asks for at most 330 s; the rest are asked in the next run. 429 stops all requests for 1 hour (403: 6 hours); 5xx and network errors are retried once, and 5 failing places in a row end the run. If a place cannot be fetched, the saved forecast (up to 6 h after MET last confirmed it) and then the previously published value (up to 6 h) are used. GFS is read from the [public AWS bucket](https://registry.opendata.aws/noaa-gfs-bdp-pds/) with range requests: upper winds from the 1° grid (about 45 requests, 5 MB per new 6-hourly cycle) and 10 m winds from the 0.25° grid using land points only (about 13 requests, 12 MB); 0–3 requests otherwise. Surface wind speed is the mean of the GFS 10 m land-point wind and MET's wind times 0.7 (MET read stronger than station observations, especially on Japanese coasts); direction is GFS. Without GFS, MET times 0.7 is used alone. A run that asks MET takes about 3–5 minutes (limit 14). Scheduled runs can be late or dropped, and stop after 60 days without repository activity (press **Enable workflow**).
+**Requests** (`tools/metno.py`): identified User-Agent, at most 4 decimals, gzip, redirects; each place at most **once per 3 hours** (and never before `Expires`), then with `If-Modified-Since`; responses are kept between runs with `actions/cache`. Sequential, at most 4 per second. Hourly runs make at most about 2,900 MET requests a day for 362 places (the limit is 20 per second per application, across all installations). One run asks for at most 330 s; the rest are asked in the next run. 429 stops all requests for 1 hour (403: 6 hours); 5xx and network errors are retried once, and 5 failing places in a row end the run. If a place cannot be fetched, the saved forecast (up to 6 h after MET last confirmed it) and then the previously published value (up to 6 h) are used. GFS is read from the [public AWS bucket](https://registry.opendata.aws/noaa-gfs-bdp-pds/) with range requests: upper winds from the 1° grid (about 45 requests, 5 MB per new 6-hourly cycle) and 10 m winds from the 0.25° grid using land points only (about 13 requests, 12 MB); 0–3 requests otherwise. Surface wind speed is the mean of the GFS 10 m land-point wind and MET's wind times 0.7 (MET read stronger than station observations, especially on Japanese coasts); direction is GFS. Without GFS, MET times 0.7 is used alone. A run that asks MET takes about 3–5 minutes (limit 14). Scheduled runs can be late or dropped, and stop after 60 days without repository activity (press **Enable workflow**).
 
 **Weather types:** `clearsky`/`fair` → 1; `partlycloudy` → 2; `cloudy` → 3; `fog` → 4; any `…rain…` → 5, or 6 from 7.6 mm/h (MET's `heavyrain` starts around 1 mm/h, so the symbol's light/heavy is ignored); anything with `andthunder` → 7; other `…sleet…` → 8; other `…snow…` → 9; unknown symbols → 0.
 

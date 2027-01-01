@@ -964,7 +964,7 @@ class PlacesTest(unittest.TestCase):
         self.places = bf.load_places(os.path.join(ROOT, "places.json"))
 
     def test_count_and_required(self):
-        self.assertTrue(360 <= len(self.places) <= 400)
+        self.assertTrue(362 <= len(self.places) <= 400)
         ids = {p["id"] for p in self.places}
         need = ("sapporo tokyo osaka naha seoul taipei beijing singapore sydney dubai cairo paris london "
                 "reykjavik new_york los_angeles honolulu sao_paulo").split()
@@ -975,6 +975,21 @@ class PlacesTest(unittest.TestCase):
         old = [[p["id"], p["name"], p["lat"], p["lon"]] for p in self.places[:160]]
         text = json.dumps(old, ensure_ascii=False, separators=(",", ":"))
         self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(), "d84175e9efb16ad4592f24d039cf29fe5bd769ace683e6c8d1cfca66b7dabe9d")
+
+    def test_first_360_are_unchanged(self):
+        old = [[p["id"], p["name"], p["lat"], p["lon"], p.get("alt")] for p in self.places[:360]]
+        text = json.dumps(old, ensure_ascii=False, separators=(",", ":"))
+        self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(), "709d02bce72168322893e75afef24c22f0f37bffd44aebcfda42c08242dca32e")
+
+    def test_hokkaido_picks_the_nearest_place(self):
+        entries = [bf.parse_location(record(p), p, NOW) for p in self.places]
+        feed = bf.make_feed(entries, NOW)
+        towns = {"asahikawa": [(43.76, 142.37), (43.34, 142.38), (44.36, 142.46)],   # 旭川・富良野・名寄
+                 "obihiro": [(42.92, 143.20), (42.98, 144.38), (42.30, 143.31)],     # 帯広・釧路・広尾
+                 "sapporo": [(43.06, 141.35), (43.19, 141.00), (42.63, 141.61)]}  # 札幌・小樽・苫小牧
+        for pid, points in towns.items():
+            for lat, lon in points:
+                self.assertEqual(reader.pick(feed, lat, lon, NOW)["id"], pid, (lat, lon))
 
     def test_altitude_is_sent_only_where_given(self):
         plain = {"id": "a", "lat": 72.58, "lon": -38.46}

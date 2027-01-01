@@ -358,5 +358,7 @@
   {"id": "daru", "name": "ダル", "lat": -9.11, "lon": 143.23},
   {"id": "as_sulayyil", "name": "アス・スライール", "lat": 20.46, "lon": 45.57},
   {"id": "tefe", "name": "テフェ", "lat": -3.36, "lon": -64.7},
-  {"id": "cebu", "name": "セブ", "lat": 10.32, "lon": 123.9}
+  {"id": "cebu", "name": "セブ", "lat": 10.32, "lon": 123.9},
+  {"id": "asahikawa", "name": "旭川", "lat": 43.76, "lon": 142.37},
+  {"id": "obihiro", "name": "帯広", "lat": 42.92, "lon": 143.21}
 ]
