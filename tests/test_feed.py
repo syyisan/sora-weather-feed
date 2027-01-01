@@ -757,15 +757,15 @@ class BuildTest(unittest.TestCase):
         self.assertFalse(out.alert)
 
     def test_shape_is_unchanged(self):
-        """公開中のワールドが読む形。今ある項目は減らさない・変えない(fp と fw2・fc2・pw・pc・rh・rh3 は後から足した欄)。"""
+        """公開中のワールドが読む形。今ある項目は減らさない・変えない(fp と fw2・fc2・pw・pc・rh・rh3・fwind・pwind は後から足した欄)。"""
         out = build()
         f = feed_of(out)
         self.assertEqual(set(f), {"v", "made", "src", "url", "maxKm", "maxAge", "places"})
         self.assertEqual(set(f["places"][0]), {"id", "la", "lo", "t", "w", "c", "p", "tc", "ws", "wd",
                                                "ls", "ld", "hs", "hd", "f0", "fw", "fc", "fp",
-                                               "fw2", "fc2", "pw", "pc", "rh", "rh3"})
-        self.assertEqual([len(f["places"][0][k]) for k in ("fw", "fc", "fp", "fw2", "fc2", "pw", "pc", "rh3")],
-                         [16, 16, 16, 8, 8, 4, 4, 4])
+                                               "fw2", "fc2", "pw", "pc", "rh", "rh3", "fwind", "pwind"})
+        self.assertEqual([len(f["places"][0][k]) for k in ("fw", "fc", "fp", "fw2", "fc2", "pw", "pc", "rh3", "fwind", "pwind")],
+                         [16, 16, 16, 8, 8, 4, 4, 4, 24, 4])
         w = json.loads(out.files["wind.json"])
         self.assertEqual(set(w), {"v", "made", "gen", "step", "t0", "knots", "src", "url", "maxKm", "places"})
         self.assertEqual(set(w["places"][0]), {"id", "la", "lo", "b", "l", "h"})
@@ -1016,7 +1016,8 @@ class PlacesTest(unittest.TestCase):
                     "tc": -40.5, "ws": 30.5, "wd": 359, "ls": 100.5, "ld": 359, "hs": 130.5, "hd": 359,
                     "f0": NOW, "fw": [9] * 16, "fc": [-40] * 16, "fp": [123.4] * 16,
                     "fw2": [9] * 8, "fc2": [-40] * 8, "fp2": [123.4] * 8,
-                    "pw": [9] * 4, "pc": [-40] * 4, "pp": [123.4] * 4}
+                    "pw": [9] * 4, "pc": [-40] * 4, "pp": [123.4] * 4,
+                    "rh": 100, "rh3": [100] * 4, "fwind": [1599] * 24, "pwind": [1599] * 4}
                    for p in self.places]
         self.assertLessEqual(len(bf.encode_feed(bf.make_feed(entries, NOW))), bf.MAX_FEED_BYTES)
         # 1回に全地点を順に聞いても(1件に0.6秒かかっても。実測は約0.4秒)、時間の枠に入る。速さは毎秒4回まで。
@@ -1256,6 +1257,108 @@ class HumidityTest(unittest.TestCase):
         self.assertEqual(reader.pick(feed, 35.69, 139.69, NOW + 5 * 3600 + 3000)["humidity"], 67)
         del feed["places"][0]["rh"], feed["places"][0]["rh3"]
         self.assertIsNone(reader.pick(feed, 35.69, 139.69, NOW)["humidity"])
+
+
+class SurfaceWindTest(unittest.TestCase):
+    """予報と過ぎた時の地上の風(fwind・pwind)。値は 速さ(m/s)×16 + 16方位、0 は無風。"""
+
+    def test_code(self):
+        for speed, wind_from, code in ((0, 90, 0), (0.49, 180, 0), (0.5, 0, 16), (3.2, 300, 3 * 16 + 13),
+                                       (5, 359, 80), (5, 11.24, 80), (5, 11.25, 81), (150, 360, 99 * 16)):
+            self.assertEqual(bf.wind_code(speed, wind_from), code, (speed, wind_from))
+        self.assertEqual(bf.wind_code(1000, 337.5), bf.MAX_WIND_CODE)
+
+    def test_same_recipe_as_now(self):
+        e = bf.parse_location(record(), PLACES[0], NOW, None, surface_at())
+        self.assertEqual((e["ws"], e["wd"]), (3.2, 300))
+        self.assertEqual(e["fwind"], [3 * 16 + 13] * 24)    # 24時間先まで、どの枠も GFS と MET の平均
+        e = bf.parse_location(record(), PLACES[0], NOW)     # GFS が無い時は MET の 0.7 倍
+        self.assertEqual(e["fwind"], [2 * 16 + 0] * 24)
+
+    def test_each_hour_has_its_own_value(self):
+        r = record()
+        for n, row in enumerate(r["hours"]):
+            row[metno.SPEED], row[metno.FROM] = n / 0.7, (n * 22.5) % 360
+        e = bf.parse_location(r, PLACES[0], NOW)
+        f0 = e["f0"]
+        for i in (0, 1, 15, 16, 23):
+            n = next(n for n, row in enumerate(r["hours"]) if row[metno.T] == f0 + i * 3600)
+            self.assertEqual(reader.forecast_wind(e, f0 + i * 3600), (n, (n * 22.5) % 360), i)
+        self.assertIsNone(reader.forecast_wind(e, f0 - 3600))
+        self.assertIsNone(reader.forecast_wind(e, f0 + 24 * 3600))
+
+    def test_gfs_between_steps_and_beyond_its_end(self):
+        t0 = HOUR0 - HOUR0 % gfs.STEP_SEC
+        times = {t0 + k * gfs.STEP_SEC: {"tokyo": [0.0, -(10.0 + 6 * k)]} for k in range(4)}  # 北風が強まる
+        e = bf.parse_location(record(speed=0.0), PLACES[0], NOW, None, gfs.Upper(t0, times))
+        for i in (0, 1, 2):
+            t = e["f0"] + i * 3600
+            speed = (10.0 + 2 * (t - t0) / 3600) / 2
+            self.assertEqual(reader.forecast_wind(e, t), (bf._round_half_up(speed), 0.0), i)
+        self.assertEqual(e["fwind"][-1], 0)                 # GFS が届かない先は MET だけ(この見本は無風)
+
+    def test_short_record_has_16(self):
+        r = record()
+        r["hours"], r["rh"] = r["hours"][:18], r["rh"][:18]
+        e = bf.parse_location(r, PLACES[0], NOW)
+        self.assertNotIn("fw2", e)
+        self.assertEqual(len(e["fwind"]), 16)
+        bf.check_entry(e)
+
+    def entry(self, hour, speed, old=None):
+        now = NOW + hour * 3600
+        e = bf.parse_location(record(now=now, speed=speed / 0.7, direction=90), PLACES[0], now)
+        bf.add_past(e, old)
+        return e
+
+    def test_past_is_what_was_published(self):
+        a = self.entry(0, 3)
+        self.assertEqual(a["pwind"], [None, None, None, 3 * 16 + 4])
+        b = self.entry(1, 5, a)
+        self.assertEqual(b["pwind"], [None, None, 3 * 16 + 4, 5 * 16 + 4])
+        c = self.entry(3, 0, b)                             # 1時間抜けた所は null
+        self.assertEqual(c["pwind"], [3 * 16 + 4, 5 * 16 + 4, None, 0])
+        self.assertEqual([w is None for w in c["pwind"]], [w == 0 for w in c["pw"]])
+        bf.check_entry(c)
+        self.assertEqual(reader.past_wind(c, c["t"] - 3 * 3600), (3, 90.0))
+        self.assertEqual(reader.past_wind(c, c["t"] - 3600), (5, 90.0))   # その時が抜けたら1時間前
+        self.assertEqual(reader.past_wind(c, c["t"]), (0, None))
+        self.assertIsNone(reader.past_wind(c, c["t"] - 4 * 3600))
+
+    def test_first_publication_of_the_hour_is_kept(self):
+        a = self.entry(0, 3)
+        later = dict(a, t=a["t"] + 900, ws=7)
+        bf.add_past(later, a)
+        self.assertEqual(later["pwind"][-1], 3 * 16 + 4)
+
+    def test_previous_without_wind(self):
+        a = self.entry(0, 3)
+        b = self.entry(1, 5, a)
+        del b["pwind"], b["fwind"]                          # 風を足す前の配信
+        c = self.entry(2, 6, b)
+        self.assertEqual(c["pwind"], [None, None, 5 * 16 + 4, 6 * 16 + 4])  # 前の「今」の風だけは分かる
+        self.assertNotEqual(c["pw"][1], 0)
+
+    def test_check_and_broken_previous(self):
+        good = self.entry(0, 3)
+        bf.check_entry(good)
+        for key, value in (("fwind", good["fwind"][:20]), ("fwind", [1600] * 24), ("fwind", [1.5] * 24),
+                           ("fwind", [None] * 24), ("fwind", 5), ("pwind", [1] * 3), ("pwind", [-1] * 4),
+                           ("pwind", ["a"] * 4), ("pwind", None)):
+            bad = dict(good, **{key: value})
+            with self.assertRaises(bf.Invalid, msg=(key, value)):
+                bf.check_entry(bad)
+            feed = json.dumps(bf.make_feed([dict(bad)], NOW)).encode()
+            got = bf.parse_previous(feed, log=lambda *a: None)["places"]["tokyo"]
+            self.assertNotIn(key, got)
+            self.assertIn("pw", got)
+            self.assertIn("fw2", got)
+
+    def test_reader_without_fields(self):
+        e = self.entry(0, 3)
+        del e["fwind"], e["pwind"]
+        self.assertIsNone(reader.forecast_wind(e, e["f0"]))
+        self.assertIsNone(reader.past_wind(e, e["t"]))
 
 
 class ReaderTest(unittest.TestCase):

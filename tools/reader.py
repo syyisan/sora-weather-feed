@@ -92,6 +92,36 @@ def timeline(place, now, utc_offset_hours, ahead=6):
     value = past_value(place, before)
     return {"past": (before, value[0], value[1]) if value else (before, None, None), "ahead": slots}
 
+# ---- 予報と過ぎた時の地上の風(weather.json の fwind・pwind) ----
+
+def surface_code(code):
+    """(速さ m/s, 吹いて来る方角)。無風は (0, None)。欄や値が無い時は None。"""
+    if code is None:
+        return None
+    speed, direction = divmod(int(code), 16)
+    return (speed, direction * 22.5) if speed else (0, None)
+
+
+def forecast_wind(place, t):
+    """予報の枠の時刻 t(f0 から1時間おき)の風。無ければ None。番号は fw に fw2 を続けた物と同じ。"""
+    v = place.get("fwind")
+    i = int((t - place["f0"]) // STEP_SEC)
+    return surface_code(v[i]) if v and 0 <= i < len(v) else None
+
+
+def past_wind(place, t):
+    """時刻 t に配った風。枠の選び方は past_value と同じ(天候のある時の風)。無ければ None。"""
+    pw, v = place.get("pw"), place.get("pwind")
+    if not pw or not v:
+        return None
+    hour = int(t // 3600)
+    for h in (hour, hour - 1):
+        k = len(pw) - 1 + h - place["t"] // 3600
+        if 0 <= k < len(pw) and pw[k] != 0:
+            return surface_code(v[k])
+    return None
+
+
 # ---- 風(wind.json) ----
 
 # 風速の区切り(wind.json の knots)ごとの、雲の速さ(m/s)。ここは配信ではなく読む側の定数。

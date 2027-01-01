@@ -35,6 +35,11 @@ UPPER_WINDS = (("ls", "ld", "850hPa"), ("hs", "hd", "400hPa"))
 MAX_WIND_MS = wind.MAX_SPEED
 
 MET_WIND_FACTOR = 0.7        # MET の地上の風は実測より強く出るので、この倍率で使う(実測に合わせた値)
+# 予報と過ぎた時の地上の風(fwind・pwind)は、速さと向きを1つの数にする: 速さ(m/s の整数)×16 + 16方位。
+# 0 は無風(0.5m/s 未満)で、向きは無い。向きは wd と同じ吹いて来る方角(0=北、4=東、8=南、12=西)。
+WIND_DIRECTIONS = 16
+MAX_WIND_STEP = 99
+MAX_WIND_CODE = MAX_WIND_STEP * WIND_DIRECTIONS + WIND_DIRECTIONS - 1
 NOW_STEP_SEC = 900           # 「今」の値の時刻の刻み。前後の1時間の値から寄せる。
 MAX_PLACE_ERROR_KM = 10      # 応答の座標は、聞いた座標とほぼ同じになる
 FORECAST_SLOTS = 16          # 1時間ごと。読む側が 3時間おきに 4つ選ぶ。
@@ -86,6 +91,27 @@ def load_places(path):
     return places
 
 
+# ---- 地上の風 ----
+
+def surface_wind(met_speed, met_from, ground):
+    """(速さ m/s, 吹いて来る方角)。速さは、GFS(陸の点)と弱めた MET の平均(どちらか片方より実測に近い)。
+
+    向きは GFS。ground(GFS の東と北の成分)が無い時は、弱めた MET だけを使う。
+    """
+    met_speed *= MET_WIND_FACTOR
+    if not ground:
+        return met_speed, met_from
+    gfs_speed, wind_from = wind.from_uv(*ground)
+    return (gfs_speed + met_speed) / 2, wind_from
+
+
+def wind_code(speed, wind_from):
+    step = min(_round_half_up(speed), MAX_WIND_STEP)
+    if step <= 0:
+        return 0
+    return step * WIND_DIRECTIONS + _round_half_up(wind_from * WIND_DIRECTIONS / 360) % WIND_DIRECTIONS
+
+
 # ---- 値の確かめ ----
 
 def check_item(record, place):
@@ -113,7 +139,7 @@ def parse_location(record, place, now, upper=None, surface=None):
     if weather == convert.UNKNOWN:
         raise Invalid(label + ": 知らない天気の記号です: %r" % (here[metno.SYMBOL],))
 
-    codes, temps, rains = [], [], []
+    codes, temps, rains, winds = [], [], [], []
     ahead = hours[i + 1:i + 1 + FORECAST_SLOTS + MORE_SLOTS]
     if len(ahead) < FORECAST_SLOTS + MORE_SLOTS:  # 続きがそろわない時は、続きを出さない
         ahead = ahead[:FORECAST_SLOTS]
@@ -123,22 +149,17 @@ def parse_location(record, place, now, upper=None, surface=None):
         codes.append(convert.classify(row[metno.SYMBOL], row[metno.PRECIP]))
         temps.append(_round_half_up(_number(row[metno.TEMP], -100, 70, label + " 予報の気温")))
         rains.append(_short(row[metno.PRECIP]))
+        winds.append(wind_code(*surface_wind(row[metno.SPEED], row[metno.FROM],
+                                             surface.at(label, row[metno.T]) if surface else None)))
 
     f = (t - here[metno.T]) / 3600
 
     def between(column):
         return here[column] + (after[column] - here[column]) * f
 
-    # 地上の風の速さは、GFS(陸の点)と、弱めた MET の平均(どちらか片方より実測に近い)。
-    # 向きは GFS。GFS が無い時は、弱めた MET だけを使う
-    ground = surface.at(label, t) if surface else None
-    met_speed = between(metno.SPEED) * MET_WIND_FACTOR
-    if ground:
-        gfs_speed, wind_from = wind.from_uv(*ground)
-        wind_speed = (gfs_speed + met_speed) / 2
-    else:
-        turn = (after[metno.FROM] - here[metno.FROM] + 180) % 360 - 180  # 近い方へ回す
-        wind_speed, wind_from = met_speed, here[metno.FROM] + turn * f
+    turn = (after[metno.FROM] - here[metno.FROM] + 180) % 360 - 180  # 近い方へ回す
+    wind_speed, wind_from = surface_wind(between(metno.SPEED), here[metno.FROM] + turn * f,
+                                         surface.at(label, t) if surface else None)
     entry = {
         "id": place["id"],
         "la": _short(place["lat"], 2),
@@ -154,6 +175,7 @@ def parse_location(record, place, now, upper=None, surface=None):
         "fw": codes[:FORECAST_SLOTS],
         "fc": temps[:FORECAST_SLOTS],
         "fp": rains[:FORECAST_SLOTS],
+        "fwind": winds,  # fw に fw2 を続けた物と同じ並び・同じ数
     }
     if len(codes) > FORECAST_SLOTS:
         entry["fw2"], entry["fc2"] = codes[FORECAST_SLOTS:], temps[FORECAST_SLOTS:]
@@ -312,6 +334,8 @@ def check_entry(e):
     check_more(e)
     check_past(e)
     check_humidity(e)
+    check_forecast_wind(e)
+    check_past_wind(e)
 
 
 def _list(e, key, count):
@@ -359,6 +383,26 @@ def check_humidity(e):
             _integer(v, 0, 100, e["id"] + " rh3")
 
 
+def check_forecast_wind(e):
+    """予報の風。後で足した欄。数は、予報の続きがある時は24、無い時は16。"""
+    if "fwind" not in e:
+        return
+    v = e["fwind"]
+    if not isinstance(v, list) or len(v) not in (FORECAST_SLOTS, FORECAST_SLOTS + MORE_SLOTS):
+        raise Invalid(e["id"] + ": fwind の数が違います")
+    for a in v:
+        _integer(a, 0, MAX_WIND_CODE, e["id"] + " fwind")
+
+
+def check_past_wind(e):
+    """過ぎた時の風。無い枠は null。"""
+    if "pwind" not in e:
+        return
+    for a in _list(e, "pwind", PAST_HOURS):
+        if a is not None:
+            _integer(a, 0, MAX_WIND_CODE, e["id"] + " pwind")
+
+
 def add_past(entry, old):
     """entry(今回の値)に、過ぎた時の「今」の値を足す。
 
@@ -367,6 +411,7 @@ def add_past(entry, old):
     """
     hour = entry["t"] // 3600
     seen = {}  # UTC の時 → (天候, 気温, 降水)
+    winds = {}  # UTC の時 → 風(wind_code)。pwind が無い配信から引き継ぐ時は、天候だけがある時もある
     if old and old["la"] == entry["la"] and old["lo"] == entry["lo"] and old["t"] <= entry["t"]:
         then = old["t"] // 3600
         if "pw" in old:
@@ -374,8 +419,16 @@ def add_past(entry, old):
                 if w != convert.UNKNOWN:
                     seen[then - (PAST_HOURS - 1) + i] = (w, old["pc"][i], old["pp"][i] if "pp" in old else 0)
         seen.setdefault(then, (old["w"], _round_half_up(old["tc"]), old["p"]))
+        if "pwind" in old:
+            for i, v in enumerate(old["pwind"]):
+                if v is not None:
+                    winds[then - (PAST_HOURS - 1) + i] = v
+        winds.setdefault(then, wind_code(old["ws"], old["wd"]))
     seen.setdefault(hour, (entry["w"], _round_half_up(entry["tc"]), entry["p"]))
-    rows = [seen.get(h, (convert.UNKNOWN, None, 0)) for h in range(hour - PAST_HOURS + 1, hour + 1)]
+    winds.setdefault(hour, wind_code(entry["ws"], entry["wd"]))
+    past_hours = range(hour - PAST_HOURS + 1, hour + 1)
+    rows = [seen.get(h, (convert.UNKNOWN, None, 0)) for h in past_hours]
+    entry["pwind"] = [winds.get(h) for h in past_hours]
     entry["pw"] = [r[0] for r in rows]
     entry["pc"] = [r[1] for r in rows]
     if convert.SNOW in entry["pw"]:
@@ -383,11 +436,12 @@ def add_past(entry, old):
 
 
 def drop_bad_extras(e, log):
-    """前の配信の、予報の続き・過ぎた値・湿度がこわれていれば、その欄だけを捨てる。"""
+    """前の配信の、予報の続き・過ぎた値・湿度・風がこわれていれば、その欄だけを捨てる。"""
     if not isinstance(e, dict) or not isinstance(e.get("id"), str):
         return
     for check, keys in ((check_more, ("fw2", "fc2", "fp2")), (check_past, ("pw", "pc", "pp")),
-                        (check_humidity, ("rh", "rh3"))):
+                        (check_humidity, ("rh", "rh3")),
+                        (check_forecast_wind, ("fwind",)), (check_past_wind, ("pwind",))):
         try:
             check(e)
         except Invalid as err:

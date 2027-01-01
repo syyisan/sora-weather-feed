@@ -31,8 +31,8 @@ LEVELS = (850, 400)
 WANTED = tuple((name, level) for level in LEVELS for name in ("UGRD", "VGRD"))  # 置き場の並びもこの順
 NI, NJ = 360, 181             # 上空に使う 1度格子(経度の数, 緯度の数)
 SURFACE_GRID = (1440, 721)    # 地上に使う 0.25度格子
-SURFACE_AHEAD_SEC = 12 * 3600  # 地上の風は「今」だけに使う。取れない時の備えにこれだけ先まで持つ
-SURFACE_DEADLINE_SEC = 45
+SURFACE_AHEAD_SEC = 24 * 3600  # 地上の風は「今」と予報の枠(f0 の23時間後まで)に使う
+SURFACE_DEADLINE_SEC = 90      # 空の置き場から 24時間先まで取って、実測 約35秒
 SURFACE_WANTED = (("UGRD", "10 m above ground"), ("VGRD", "10 m above ground"))
 LAND_WANTED = ("LAND", "surface")
 # (分野, 分類, 項目, 面の種類) → 名前
