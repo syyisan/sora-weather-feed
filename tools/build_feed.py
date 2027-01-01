@@ -42,7 +42,7 @@ MAX_AGE_SEC = 6 * 3600       # これより古い地点の値は使わない。
 ALERT_AGE_SEC = 3 * 3600     # 全部失敗した時、前の配信がこれより古ければ異常終了する。
 UPSTREAM_MAX_SKEW_SEC = 3 * 3600
 MIN_USABLE_RATIO = 0.6       # 使える地点がこの割合より少なければ配らない。
-MAX_FEED_BYTES = 100_000
+MAX_FEED_BYTES = 200_000     # 360地点で約100KB。超えたら作りを見直す
 MAX_PREVIOUS_BYTES = 1_000_000
 # 地磁気の Kp 指数(実測と3日先までの予報)。NOAA SWPC の物は米国政府の公有。
 KP_URL = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json"
@@ -74,6 +74,8 @@ def load_places(path):
         seen.add(pid)
         _number(p.get("lat"), -90, 90, pid + " の lat")
         _number(p.get("lon"), -180, 180, pid + " の lon")
+        if "alt" in p:
+            _integer(p["alt"], -500, 9000, pid + " の alt")
     return places
 
 

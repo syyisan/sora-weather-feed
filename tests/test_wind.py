@@ -434,11 +434,11 @@ class SeriesTest(unittest.TestCase):
 
 
 class SizeTest(unittest.TestCase):
-    def test_160_places(self):
+    def test_all_places(self):
         places = bf.load_places(os.path.join(ROOT, "places.json"))
         fresh = {p["id"]: fake_series(p, NOW) for p in places}
         doc = wind.advance(None, places, fresh, NOW)
-        self.assertLess(len(wind.encode(doc)), 100_000)
+        self.assertLess(len(wind.encode(doc)), 200_000)
         for e in doc["places"]:  # 何年も積み上げた後の桁
             for k in ("l", "h"):
                 e[k]["x"] = [-123456789.5] * 5

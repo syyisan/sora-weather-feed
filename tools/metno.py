@@ -29,7 +29,7 @@ CACHE_MAX_SEC = 6 * 3600     # 最後に MET が「これで最新」と答え�
 MODEL_MAX_AGE_SEC = 24 * 3600  # 予報の更新がこれより古い応答は使わない
 REQUEST_INTERVAL = 0.25      # 毎秒4回まで
 TIMEOUT_SEC = 20
-DEADLINE_SEC = 240           # これを過ぎたら、残りの地点は問い合わせない
+DEADLINE_SEC = 330           # これを過ぎたら、残りの地点は問い合わせない(次の回に聞く)
 RETRY_WAIT = 5
 MAX_FAILURES = 5             # 続けてこの数の地点が失敗したら、今回はやめる
 HOLD_429_SEC = 3600          # 429 の後に控える時間(Retry-After が長ければそちら)
@@ -48,7 +48,9 @@ def request_url(place):
     def degrees(v):
         return ("%.4f" % v).rstrip("0").rstrip(".")
 
-    return "%s?lat=%s&lon=%s" % (API_URL, degrees(place["lat"]), degrees(place["lon"]))
+    url = "%s?lat=%s&lon=%s" % (API_URL, degrees(place["lat"]), degrees(place["lon"]))
+    # MET の地形の標高が大きく違う地点だけ、places.json の alt(m)を渡す(グリーンランド内陸は 0m になる)
+    return url + "&altitude=%d" % place["alt"] if "alt" in place else url
 
 
 def check_user_agent(agent=None, repository=None):

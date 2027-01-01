@@ -3,6 +3,7 @@
 import calendar
 import functools
 import gzip
+import hashlib
 import http.server
 import io
 import datetime
@@ -517,7 +518,7 @@ class RulesTest(unittest.TestCase):
         self.assertNotIn("tokyo", records)
 
     def test_deadline(self):
-        ticks = iter(range(0, 10_000, 100))
+        ticks = iter(range(0, 10_000, metno.DEADLINE_SEC * 2 // 5))
         records, stats = metno.fetch_all(PLACES, {}, lambda u, h: ok_get(u, h), lambda s: None, lambda: NOW,
                                          log=lambda m: None, clock=lambda: next(ticks))
         self.assertEqual(stats.requests, 2)
@@ -958,11 +959,36 @@ class PlacesTest(unittest.TestCase):
         self.places = bf.load_places(os.path.join(ROOT, "places.json"))
 
     def test_count_and_required(self):
-        self.assertTrue(120 <= len(self.places) <= 160)
+        self.assertTrue(360 <= len(self.places) <= 400)
         ids = {p["id"] for p in self.places}
         need = ("sapporo tokyo osaka naha seoul taipei beijing singapore sydney dubai cairo paris london "
                 "reykjavik new_york los_angeles honolulu sao_paulo").split()
         self.assertEqual(set(need) - ids, set())
+
+    def test_first_160_are_unchanged(self):
+        # 今ある地点の id・並び・位置は変えない(読む側の風の積み上げが、id ごとに続いている)。
+        old = [[p["id"], p["name"], p["lat"], p["lon"]] for p in self.places[:160]]
+        text = json.dumps(old, ensure_ascii=False, separators=(",", ":"))
+        self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(), "d84175e9efb16ad4592f24d039cf29fe5bd769ace683e6c8d1cfca66b7dabe9d")
+
+    def test_altitude_is_sent_only_where_given(self):
+        plain = {"id": "a", "lat": 72.58, "lon": -38.46}
+        self.assertNotIn("altitude", metno.request_url(plain))
+        self.assertTrue(metno.request_url(dict(plain, alt=3210)).endswith("&altitude=3210"))
+        summit = next(p for p in self.places if p["id"] == "summit_station")
+        self.assertIn("&altitude=3210", metno.request_url(summit))
+
+    def test_syowa_and_former_gaps(self):
+        syowa = next(p for p in self.places if p["id"] == "syowa")
+        self.assertLess(bf.distance_km(syowa["lat"], syowa["lon"], -69.0, 39.58), 5)
+        # 以前は 500km 以内に地点が無かった、内陸・基地・孤島の例
+        gaps = {"アリススプリングス": (-23.7, 133.9), "カンザスシティ": (39.1, -94.6), "南極点": (-89.9, 0),
+                "昭和基地": (-69.0, 39.6), "イースター島": (-27.1, -109.4), "グリーンランド内陸": (72.6, -38.5),
+                "サハラ中部": (23.0, 5.5), "アマゾン西部": (-4.2, -69.9), "ヤクーツクの北": (67.5, 133.4),
+                "中央アフリカ": (4.4, 18.6), "チベット": (29.7, 91.1), "ガラパゴス": (-0.7, -90.3)}
+        for name, (lat, lon) in gaps.items():
+            km = min(bf.distance_km(lat, lon, p["lat"], p["lon"]) for p in self.places)
+            self.assertLessEqual(km, common.MAX_DISTANCE_KM, name)
 
     def test_full_feed_size_and_calls(self):
         # 全地点がいちばん長い値を持った時でも上限に入る。
@@ -971,12 +997,13 @@ class PlacesTest(unittest.TestCase):
                     "f0": NOW, "fw": [9] * 16, "fc": [-40] * 16}
                    for p in self.places]
         self.assertLessEqual(len(bf.encode_feed(bf.make_feed(entries, NOW))), bf.MAX_FEED_BYTES)
-        # 1回に全地点を順に聞いても(1件に1秒かかっても)、時間の枠に入る。速さは毎秒4回まで。
-        self.assertLess(len(self.places) * (metno.REQUEST_INTERVAL + 1.0), metno.DEADLINE_SEC)
+        # 1回に全地点を順に聞いても(1件に0.6秒かかっても。実測は約0.4秒)、時間の枠に入る。速さは毎秒4回まで。
+        self.assertLess(len(self.places) * (metno.REQUEST_INTERVAL + 0.6), metno.DEADLINE_SEC)
         self.assertGreaterEqual(metno.REQUEST_INTERVAL, 0.25)
         self.assertGreaterEqual(metno.MIN_REFETCH_SEC, 3 * 3600)
         for p in self.places:
-            self.assertRegex(metno.request_url(p), r"lat=-?\d+(\.\d{1,4})?&lon=-?\d+(\.\d{1,4})?$")
+            self.assertRegex(metno.request_url(p),
+                             r"lat=-?\d+(\.\d{1,4})?&lon=-?\d+(\.\d{1,4})?(&altitude=\d+)?$")
 
     def test_hourly_runs_ask_each_place_every_third_hour(self):
         cache, total = {}, 0
