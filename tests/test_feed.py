@@ -53,7 +53,7 @@ def iso(t):
 
 
 def reply(place, now=NOW, temp=11.34, symbol="lightrain_day", cloud=90.0, precip=0.3,
-          speed=3.44, direction=360.0, elevation=40):
+          speed=3.44, direction=360.0, elevation=40, humidity=60.0):
     """MET の compact の応答の形をした物。気温は1時間ごとに1℃上がる。"""
     start = now - now % 3600
 
@@ -61,6 +61,8 @@ def reply(place, now=NOW, temp=11.34, symbol="lightrain_day", cloud=90.0, precip
         data = {"instant": {"details": {
             "air_temperature": temp + i % 24, "cloud_area_fraction": cloud,
             "wind_speed": speed, "wind_from_direction": direction}}}
+        if humidity is not None:  # 湿度は1時間ごとに1%上がる
+            data["instant"]["details"]["relative_humidity"] = humidity + i % 24
         span = "next_1_hours" if i < 60 else "next_6_hours"
         data[span] = {"summary": {"symbol_code": symbol if i == 0 else "cloudy"},
                       "details": {"precipitation_amount": precip if i == 0 else 0.0}}
@@ -70,7 +72,7 @@ def reply(place, now=NOW, temp=11.34, symbol="lightrain_day", cloud=90.0, precip
         "type": "Feature",
         "geometry": {"type": "Point", "coordinates": [place["lon"], place["lat"], elevation]},
         "properties": {
-            "meta": {"updated_at": iso(start - 3600), "units": dict(metno.UNITS)},
+            "meta": {"updated_at": iso(start - 3600), "units": dict(metno.UNITS, relative_humidity="%")},
             "timeseries": [row(i) for i in range(70)],
         },
     }
@@ -755,15 +757,15 @@ class BuildTest(unittest.TestCase):
         self.assertFalse(out.alert)
 
     def test_shape_is_unchanged(self):
-        """公開中のワールドが読む形。今ある項目は減らさない・変えない(fp と fw2・fc2・pw・pc は後から足した欄)。"""
+        """公開中のワールドが読む形。今ある項目は減らさない・変えない(fp と fw2・fc2・pw・pc・rh・rh3 は後から足した欄)。"""
         out = build()
         f = feed_of(out)
         self.assertEqual(set(f), {"v", "made", "src", "url", "maxKm", "maxAge", "places"})
         self.assertEqual(set(f["places"][0]), {"id", "la", "lo", "t", "w", "c", "p", "tc", "ws", "wd",
                                                "ls", "ld", "hs", "hd", "f0", "fw", "fc", "fp",
-                                               "fw2", "fc2", "pw", "pc"})
-        self.assertEqual([len(f["places"][0][k]) for k in ("fw", "fc", "fp", "fw2", "fc2", "pw", "pc")],
-                         [16, 16, 16, 8, 8, 4, 4])
+                                               "fw2", "fc2", "pw", "pc", "rh", "rh3"})
+        self.assertEqual([len(f["places"][0][k]) for k in ("fw", "fc", "fp", "fw2", "fc2", "pw", "pc", "rh3")],
+                         [16, 16, 16, 8, 8, 4, 4, 4])
         w = json.loads(out.files["wind.json"])
         self.assertEqual(set(w), {"v", "made", "gen", "step", "t0", "knots", "src", "url", "maxKm", "places"})
         self.assertEqual(set(w["places"][0]), {"id", "la", "lo", "b", "l", "h"})
@@ -1147,6 +1149,98 @@ class MoreAndPastTest(unittest.TestCase):
         self.assertEqual(reader.past_value(place, HOUR0 - 3 * 3600 + 1800), (1, 10, None))
         self.assertIsNone(reader.past_value(place, HOUR0 - 4 * 3600))
         self.assertIsNone(reader.past_value({"t": HOUR0}, HOUR0))                     # 足す前の配信
+
+
+class HumidityTest(unittest.TestCase):
+    def entry(self, now=NOW, **kw):
+        return bf.parse_location(record(now=NOW, **kw), PLACES[0], now)
+
+    def test_now_and_every_third_hour(self):
+        e = self.entry()  # 15分なので、60 と 61 の間の4分の1
+        self.assertEqual(e["rh"], 60)
+        self.assertEqual(self.entry(now=NOW + 1800)["rh"], 61)
+        self.assertEqual(e["rh3"], [61, 64, 67, 70])  # f0, f0+3h, f0+6h, f0+9h
+
+    def test_temperature_and_humidity_are_the_same_hour(self):
+        e = self.entry()
+        fc = e["fc"] + e["fc2"]
+        self.assertEqual([h - 60 for h in e["rh3"]], [t - 11 for t in fc[:12:3]])
+
+    def test_missing_humidity_keeps_the_place(self):
+        rec = record(humidity=None)
+        self.assertIsNone(rec["rh"])
+        e = bf.parse_location(rec, PLACES[0], NOW)
+        self.assertNotIn("rh", e)
+        self.assertNotIn("rh3", e)
+        self.assertEqual(e["w"], cv.LIGHT_RAIN)
+
+    def test_broken_humidity_keeps_the_place(self):
+        for bad in (None, "80", -1, 200, True):
+            body = reply(PLACES[0])
+            body["properties"]["timeseries"][5]["data"]["instant"]["details"]["relative_humidity"] = bad
+            rec = metno.extract(json.dumps(body).encode())
+            self.assertIsNone(rec["rh"], bad)
+            self.assertEqual(len(rec["hours"][0]), 7)
+        body = reply(PLACES[0])
+        body["properties"]["meta"]["units"]["relative_humidity"] = "1"
+        self.assertIsNone(metno.extract(json.dumps(body).encode())["rh"])
+
+    def test_slightly_over_100_is_100(self):
+        rec2 = reply(PLACES[0])
+        for row in rec2["properties"]["timeseries"]:
+            row["data"]["instant"]["details"]["relative_humidity"] = 100.4
+        rec = metno.extract(json.dumps(rec2).encode())
+        self.assertEqual(bf.parse_location(rec, PLACES[0], NOW)["rh"], 100)
+
+    def test_check(self):
+        good = self.entry()
+        bf.check_entry(good)
+        for key, value in (("rh", 101), ("rh", 50.5), ("rh", None), ("rh3", good["rh3"][:3]),
+                           ("rh3", [101] * 4), ("rh3", 5)):
+            with self.assertRaises(bf.Invalid, msg=(key, value)):
+                bf.check_entry(dict(good, **{key: value}))
+        without = dict(good)
+        del without["rh"]
+        with self.assertRaises(bf.Invalid):  # rh3 だけは無い
+            bf.check_entry(without)
+
+    def test_broken_previous_humidity_is_dropped_not_the_place(self):
+        old = dict(self.entry(), rh=500)
+        feed = json.dumps(bf.make_feed([old], NOW)).encode()
+        got = bf.parse_previous(feed, log=lambda *a: None)["places"]["tokyo"]
+        self.assertNotIn("rh", got)
+        self.assertNotIn("rh3", got)
+        self.assertIn("fw2", got)
+
+    def test_cache_without_humidity_is_fetched_whole(self):
+        cache, seen = {}, []
+
+        def get(url, headers):
+            seen.append(dict(headers))
+            return ok_get(url, headers)
+
+        def run(now):
+            metno.fetch_all(PLACES[:1], cache, get, lambda s: None, lambda: now, lambda *a: None)
+
+        run(NOW)
+        del cache["places"]["tokyo"]["data"]["rh"]  # 湿度を足す前の置き場
+        run(NOW + 600)
+        self.assertEqual(len(seen), 1)  # 3時間たつまでは聞かない
+        run(NOW + 3 * 3600)
+        self.assertNotIn("If-Modified-Since", seen[-1])
+        self.assertIsNotNone(cache["places"]["tokyo"]["data"]["rh"])
+        run(NOW + 6 * 3600)
+        self.assertIn("If-Modified-Since", seen[-1])
+
+    def test_reader(self):
+        feed = bf.make_feed([self.entry()], NOW)
+        self.assertEqual(reader.pick(feed, 35.69, 139.69, NOW)["humidity"], 60)
+        # 2時間後は、予報の3時間おきの近い方(f0+1h → f0)
+        self.assertEqual(reader.pick(feed, 35.69, 139.69, NOW + 2 * 3600)["humidity"], 61)
+        self.assertEqual(reader.pick(feed, 35.69, 139.69, NOW + 4 * 3600)["humidity"], 64)
+        self.assertEqual(reader.pick(feed, 35.69, 139.69, NOW + 5 * 3600 + 3000)["humidity"], 67)
+        del feed["places"][0]["rh"], feed["places"][0]["rh3"]
+        self.assertIsNone(reader.pick(feed, 35.69, 139.69, NOW)["humidity"])
 
 
 class ReaderTest(unittest.TestCase):

@@ -42,6 +42,9 @@ FORECAST_SLOTS = 16          # 1時間ごと。読む側が 3時間おきに 4�
 # 配信が古くても(6時間まで)埋められる長さ。pw・pc・pp は過ぎた時の「今」の値(1時間ごとに4つ)。
 MORE_SLOTS = 8
 PAST_HOURS = 4
+# 湿度。rh は今、rh3 は予報の f0 から3時間おきの4個(f0 の9時間後まで)。
+# 予報の湿度を読むのは配信が古い時だけで、6時間より古い配信は使わないので、これで足りる。
+HUMID_SLOTS, HUMID_STEP = 4, 3
 MAX_AGE_SEC = 6 * 3600       # これより古い地点の値は使わない。
 ALERT_AGE_SEC = 3 * 3600     # 全部失敗した時、前の配信がこれより古ければ異常終了する。
 UPSTREAM_MAX_SKEW_SEC = 3 * 3600
@@ -156,6 +159,7 @@ def parse_location(record, place, now, upper=None, surface=None):
         entry["fw2"], entry["fc2"] = codes[FORECAST_SLOTS:], temps[FORECAST_SLOTS:]
         if convert.SNOW in entry["fw2"]:  # 降水の量は、雪と大雪を分けるためだけに要る
             entry["fp2"] = rains[FORECAST_SLOTS:]
+    add_humidity(entry, record, i, f)
     uv = upper.at(label, t) if upper else None
     if uv:  # 上空の風が無くても、地点は捨てない(読む側は地上の風で代える)
         elevation = record.get("alt")
@@ -167,6 +171,17 @@ def parse_location(record, place, now, upper=None, surface=None):
                 entry[speed_key], entry[dir_key] = _short(speed), _round_half_up(direction) % 360
     check_entry(entry)
     return entry
+
+
+def add_humidity(entry, record, i, f):
+    """rh(今。前後の1時間の値から寄せる)と rh3(予報の3時間おき)を足す。無い時は欄を出さない。"""
+    humidity = record.get("rh")
+    if not isinstance(humidity, list) or len(humidity) != len(record["hours"]):
+        return
+    entry["rh"] = _round_half_up(humidity[i] + (humidity[i + 1] - humidity[i]) * f)
+    # f0 = hours[i + 1]。hours は1時間おき(metno.extract が切れ目で打ち切る)
+    ahead = humidity[i + 1:i + 1 + HUMID_SLOTS * HUMID_STEP:HUMID_STEP]
+    entry["rh3"] = [_round_half_up(v) for v in ahead]
 
 
 # ---- 取得(天気は metno.py、上空の風は gfs.py。ここは前の配信と NOAA SWPC) ----
@@ -296,6 +311,7 @@ def check_entry(e):
             _number(a, 0, 10000, label + " fp")
     check_more(e)
     check_past(e)
+    check_humidity(e)
 
 
 def _list(e, key, count):
@@ -334,6 +350,15 @@ def check_past(e):
             _number(a, 0, 10000, e["id"] + " pp")
 
 
+def check_humidity(e):
+    """湿度。後で足した欄で、rh3 は無いことがある。"""
+    if "rh" in e or "rh3" in e:
+        _integer(e.get("rh"), 0, 100, e["id"] + " rh")
+    if "rh3" in e:
+        for v in _list(e, "rh3", HUMID_SLOTS):
+            _integer(v, 0, 100, e["id"] + " rh3")
+
+
 def add_past(entry, old):
     """entry(今回の値)に、過ぎた時の「今」の値を足す。
 
@@ -358,10 +383,11 @@ def add_past(entry, old):
 
 
 def drop_bad_extras(e, log):
-    """前の配信の、予報の続きか過ぎた値がこわれていれば、その欄だけを捨てる。"""
+    """前の配信の、予報の続き・過ぎた値・湿度がこわれていれば、その欄だけを捨てる。"""
     if not isinstance(e, dict) or not isinstance(e.get("id"), str):
         return
-    for check, keys in ((check_more, ("fw2", "fc2", "fp2")), (check_past, ("pw", "pc", "pp"))):
+    for check, keys in ((check_more, ("fw2", "fc2", "fp2")), (check_past, ("pw", "pc", "pp")),
+                        (check_humidity, ("rh", "rh3"))):
         try:
             check(e)
         except Invalid as err:

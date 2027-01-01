@@ -134,7 +134,9 @@ def parse_time(text):
 def extract(body):
     """応答の形を確かめて、使う物だけの短い記録にする。
 
-    {"updated", "lat", "lon", "alt", "hours": [[時刻, 気温, 雲量, 風速, 風向, 記号, 雨量], …]}
+    {"updated", "lat", "lon", "alt", "hours": [[時刻, 気温, 雲量, 風速, 風向, 記号, 雨量], …], "rh"}
+    rh は hours と同じ並びの相対湿度(%)。1つでも無い・おかしい時は None(地点は捨てない)。
+    hours の形は変えない(前の版の道具も、この置き場を読める)。
     """
     try:
         doc = json.loads(body)
@@ -144,7 +146,8 @@ def extract(body):
         for name, unit in UNITS.items():
             if meta["units"][name] != unit:
                 raise Invalid("単位が違います: " + name)
-        hours = []
+        hours, humidity = [], []
+        has_humidity = meta["units"].get("relative_humidity") == "%"
         for row in doc["properties"]["timeseries"]:
             t = parse_time(row["time"])
             data = row["data"]
@@ -164,6 +167,11 @@ def extract(body):
                 symbol,
                 number(hour["details"]["precipitation_amount"], 0, 1000, "雨量"),
             ])
+            value = now.get("relative_humidity")
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 110:
+                humidity.append(min(value, 100))
+            else:
+                has_humidity = False
             if len(hours) >= MAX_HOURS:
                 break
         if len(hours) < MIN_HOURS:
@@ -171,7 +179,7 @@ def extract(body):
         return {"updated": parse_time(meta["updated_at"]),
                 "lat": number(lat, -90, 90, "lat"), "lon": number(lon, -180, 180, "lon"),
                 "alt": None if alt is None else number(alt, -500, 9000, "標高"),
-                "hours": hours}
+                "hours": hours, "rh": humidity if has_humidity else None}
     except Invalid:
         raise
     except Exception as e:
@@ -220,7 +228,8 @@ def fetch_all(places, cache, get=http_get, sleep=time.sleep, now_fn=time.time, l
         due = entry is None or now >= max(entry["exp"], entry["chk"] + MIN_REFETCH_SEC)
         if due and not stopped and clock() - start < DEADLINE_SEC:
             headers = {}
-            if covers(record, now) and entry.get("lm"):
+            # 湿度を足す前に取った記録は、304 だと湿度が無いままになるので、丸ごと取り直す(間隔は同じ)
+            if covers(record, now) and entry.get("lm") and "rh" in record:
                 headers["If-Modified-Since"] = entry["lm"]
             if jitter and not stats.requests:
                 sleep(random.uniform(0, jitter))  # 毎回同じ時刻に集まらないように

@@ -33,6 +33,12 @@ def pick(feed, lat, lon, now):
         if fw[i] != 0:
             weather, temp, cloud = fw[i], fc[i], None  # 雲量の予報は配らない
 
+    # 相対湿度(%)。無ければ None。古い時は、予報の3時間おきの一番近い値
+    humidity = best.get("rh")
+    if now - best["t"] >= CURRENT_MAX_AGE_SEC and "rh3" in best:
+        k = int((now - f0 + 3 * STEP_SEC // 2) // (3 * STEP_SEC))
+        humidity = best["rh3"][min(max(k, 0), len(best["rh3"]) - 1)]
+
     first = max(int((now - f0) // STEP_SEC) + 1, 0)
     slots = [(f0 + i * STEP_SEC, fw[i], fc[i])
              for i in range(first, len(fw), SHOW_EVERY)][:SHOW_COUNT]
@@ -41,7 +47,7 @@ def pick(feed, lat, lon, now):
     low = (best["ls"], best["ld"]) if "ls" in best else surface
     high = (best["hs"], best["hd"]) if "hs" in best else low
     return {"id": best["id"], "km": best_km, "weather": weather, "temp": temp,
-            "cloud": cloud, "forecast": slots, "wind": surface, "wind_low": low, "wind_high": high}
+            "cloud": cloud, "humidity": humidity, "forecast": slots, "wind": surface, "wind_low": low, "wind_high": high}
 
 
 # ---- 過ぎた1枠と先の枠(3時間ごと) ----
