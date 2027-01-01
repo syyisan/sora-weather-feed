@@ -251,7 +251,9 @@ def surface_at(now=NOW, places=PLACES, **kw):
 class ParseTest(unittest.TestCase):
     def test_surface_wind(self):
         e = bf.parse_location(record(), PLACES[0], NOW, None, surface_at())
-        self.assertEqual((e["ws"], e["wd"]), (4, 300))   # GFS の 10m 風
+        self.assertEqual((e["ws"], e["wd"]), (3.2, 300))   # GFS 4 と MET 3.44×0.7 の平均。向きは GFS
+        e = bf.parse_location(record(speed=10.0, direction=45), PLACES[0], NOW, None, surface_at())
+        self.assertEqual((e["ws"], e["wd"]), (5.5, 300))
         e = bf.parse_location(record(speed=10.0, direction=45), PLACES[0], NOW)
         self.assertEqual((e["ws"], e["wd"]), (7, 45))    # GFS が無い時は MET の 0.7 倍
 
@@ -1042,12 +1044,12 @@ class ReaderTest(unittest.TestCase):
 
     def test_wind(self):
         r = self.at(35.69, 139.69)
-        self.assertEqual((r["wind"], r["wind_low"], r["wind_high"]), ((4, 300), (10, 200), (110, 251)))
+        self.assertEqual((r["wind"], r["wind_low"], r["wind_high"]), ((3.2, 300), (10, 200), (110, 251)))
         feed = json.loads(json.dumps(self.feed))
         for key in ("ls", "ld", "hs", "hd"):
             del feed["places"][0][key]
         r = self.at(35.69, 139.69, feed=feed)
-        self.assertEqual((r["wind_low"], r["wind_high"]), ((4, 300), (4, 300)))
+        self.assertEqual((r["wind_low"], r["wind_high"]), ((3.2, 300), (3.2, 300)))
 
     def test_new_fields_are_ignored(self):
         feed = json.loads(json.dumps(self.feed))

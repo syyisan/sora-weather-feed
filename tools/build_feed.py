@@ -33,7 +33,7 @@ LOW_WIND_MAX_ELEVATION_M = 1200
 UPPER_WINDS = (("ls", "ld", "850hPa"), ("hs", "hd", "400hPa"))
 MAX_WIND_MS = wind.MAX_SPEED
 
-MET_WIND_FACTOR = 0.7        # MET の地上の風を代わりに使う時の倍率(実測に合わせた値)
+MET_WIND_FACTOR = 0.7        # MET の地上の風は実測より強く出るので、この倍率で使う(実測に合わせた値)
 NOW_STEP_SEC = 900           # 「今」の値の時刻の刻み。前後の1時間の値から寄せる。
 MAX_PLACE_ERROR_KM = 10      # 応答の座標は、聞いた座標とほぼ同じになる
 FORECAST_SLOTS = 16          # 1時間ごと。読む側が 3時間おきに 4つ選ぶ。
@@ -111,13 +111,16 @@ def parse_location(record, place, now, upper=None, surface=None):
     def between(column):
         return here[column] + (after[column] - here[column]) * f
 
-    # 地上の風は GFS(陸の点)。MET の風は実測より強く出るので、GFS が無い時だけ、弱めて使う
+    # 地上の風の速さは、GFS(陸の点)と、弱めた MET の平均(どちらか片方より実測に近い)。
+    # 向きは GFS。GFS が無い時は、弱めた MET だけを使う
     ground = surface.at(label, t) if surface else None
+    met_speed = between(metno.SPEED) * MET_WIND_FACTOR
     if ground:
-        wind_speed, wind_from = wind.from_uv(*ground)
+        gfs_speed, wind_from = wind.from_uv(*ground)
+        wind_speed = (gfs_speed + met_speed) / 2
     else:
         turn = (after[metno.FROM] - here[metno.FROM] + 180) % 360 - 180  # 近い方へ回す
-        wind_speed, wind_from = between(metno.SPEED) * MET_WIND_FACTOR, here[metno.FROM] + turn * f
+        wind_speed, wind_from = met_speed, here[metno.FROM] + turn * f
     entry = {
         "id": place["id"],
         "la": _short(place["lat"], 2),
@@ -463,7 +466,7 @@ INDEX_HTML = """<!doctype html>
 <title>sora-weather-feed</title>
 <p><a href="weather.json">weather.json</a> <a href="wind.json">wind.json</a></p>
 <p><a href="https://api.met.no/">Data from MET Norway</a>
-(<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>). Winds: NOAA GFS (public domain).
+(<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>). Winds: NOAA GFS (public domain) and MET Norway.
 Modified: converted to 9 weather types; winds accumulated for cloud motion.</p>
 <p>Geomagnetic Kp: NOAA Space Weather Prediction Center (public domain).</p>
 """

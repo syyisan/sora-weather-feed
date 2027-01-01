@@ -2,7 +2,7 @@
 
 世界の約160地点の天気と風を1時間ごとにまとめ、GitHub Pages で2つの JSON として配る見本です。`weather.json`(天気、約40KB)と `wind.json`(雲を流すための風、約60〜90KB)。VRChat ワールドの String Loading で読める大きさです。Python の標準ライブラリと GitHub 公式の Actions だけで動きます。
 
-天気は **[MET Norway](https://api.met.no/) の Locationforecast 2.0**(CC BY 4.0)、風(地上10mと上空)は **NOAA の GFS**(米国政府の公有)です。どちらも商用でも使えます(条件は下の「決まり」)。
+天気は **[MET Norway](https://api.met.no/) の Locationforecast 2.0**(CC BY 4.0)、上空の風は **NOAA の GFS**(米国政府の公有)、地上10mの風は GFS と MET の平均です。どちらも商用でも使えます(条件は下の「決まり」)。
 
 ## 使い方
 
@@ -50,7 +50,7 @@
 - 地上の風: 0.25度の格子の 10m。新しい周期の時に約13回・約12MB。まわりの4点のうち**陸の点だけ**で地点へ寄せます(4点とも海なら4点全部)
 - それ以外の回は、どちらも0〜3回
 
-**地上の風を MET でなく GFS にしている理由**: MET の風は、この地点の一覧では実測より強く出ました(特に日本の海沿い)。アメダス・METAR と比べて一番近かったのが、GFS の陸の点です。GFS の地上の風が取れない時だけ、MET の風を 0.7 倍して使います。
+**地上の風の出し方**: 速さは、GFS の 10m 風(陸の点)と、MET の風×0.7 の平均です。向きは GFS です。MET の風は、この地点の一覧では実測より強く出ました(特に日本の海沿い)。アメダス・METAR と比べて、この平均が一番近くなりました。GFS の地上の風が取れない時は、MET の風×0.7 だけを使います。
 
 **GitHub**
 
@@ -113,7 +113,7 @@ That one line is the only setting. Edit `places.json` to change places.
 
 **Terms and credit:** show `Data from MET Norway` with a link to [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), say the data is converted to 9 weather types (and interpolated to the current time), and credit `NOAA GFS` for winds. `src` in `weather.json` carries this text. Do not imply endorsement by MET Norway or NOAA, and do not use the name or logo of Yr.
 
-**Requests** (`tools/metno.py`): identified User-Agent, at most 4 decimals, gzip, redirects; each place at most **once per 3 hours** (and never before `Expires`), then with `If-Modified-Since`; responses are kept between runs with `actions/cache`. Sequential, at most 4 per second. Hourly runs make at most about 1,300 MET requests a day for 160 places (the limit is 20 per second per application, across all installations). 429 stops all requests for 1 hour (403: 6 hours); 5xx and network errors are retried once, and 5 failing places in a row end the run. If a place cannot be fetched, the saved forecast (up to 6 h after MET last confirmed it) and then the previously published value (up to 6 h) are used. GFS is read from the [public AWS bucket](https://registry.opendata.aws/noaa-gfs-bdp-pds/) with range requests: upper winds from the 1° grid (about 45 requests, 5 MB per new 6-hourly cycle) and 10 m winds from the 0.25° grid using land points only (about 13 requests, 12 MB); 0–3 requests otherwise. MET's surface wind read stronger than station observations (especially on Japanese coasts), so it is used (times 0.7) only when the GFS 10 m wind is unavailable. A run that asks MET takes about 2–4 minutes (limit 10). Scheduled runs can be late or dropped, and stop after 60 days without repository activity (press **Enable workflow**).
+**Requests** (`tools/metno.py`): identified User-Agent, at most 4 decimals, gzip, redirects; each place at most **once per 3 hours** (and never before `Expires`), then with `If-Modified-Since`; responses are kept between runs with `actions/cache`. Sequential, at most 4 per second. Hourly runs make at most about 1,300 MET requests a day for 160 places (the limit is 20 per second per application, across all installations). 429 stops all requests for 1 hour (403: 6 hours); 5xx and network errors are retried once, and 5 failing places in a row end the run. If a place cannot be fetched, the saved forecast (up to 6 h after MET last confirmed it) and then the previously published value (up to 6 h) are used. GFS is read from the [public AWS bucket](https://registry.opendata.aws/noaa-gfs-bdp-pds/) with range requests: upper winds from the 1° grid (about 45 requests, 5 MB per new 6-hourly cycle) and 10 m winds from the 0.25° grid using land points only (about 13 requests, 12 MB); 0–3 requests otherwise. Surface wind speed is the mean of the GFS 10 m land-point wind and MET's wind times 0.7 (MET read stronger than station observations, especially on Japanese coasts); direction is GFS. Without GFS, MET times 0.7 is used alone. A run that asks MET takes about 2–4 minutes (limit 10). Scheduled runs can be late or dropped, and stop after 60 days without repository activity (press **Enable workflow**).
 
 **Weather types:** `clearsky`/`fair` → 1; `partlycloudy` → 2; `cloudy` → 3; `fog` → 4; any `…rain…` → 5, or 6 from 7.6 mm/h (MET's `heavyrain` starts around 1 mm/h, so the symbol's light/heavy is ignored); anything with `andthunder` → 7; other `…sleet…` → 8; other `…snow…` → 9; unknown symbols → 0.
 
