@@ -755,12 +755,15 @@ class BuildTest(unittest.TestCase):
         self.assertFalse(out.alert)
 
     def test_shape_is_unchanged(self):
-        """公開中のワールドが読む形。今ある項目は減らさない・変えない(fp は後から足した欄)。"""
+        """公開中のワールドが読む形。今ある項目は減らさない・変えない(fp と fw2・fc2・pw・pc は後から足した欄)。"""
         out = build()
         f = feed_of(out)
         self.assertEqual(set(f), {"v", "made", "src", "url", "maxKm", "maxAge", "places"})
         self.assertEqual(set(f["places"][0]), {"id", "la", "lo", "t", "w", "c", "p", "tc", "ws", "wd",
-                                               "ls", "ld", "hs", "hd", "f0", "fw", "fc", "fp"})
+                                               "ls", "ld", "hs", "hd", "f0", "fw", "fc", "fp",
+                                               "fw2", "fc2", "pw", "pc"})
+        self.assertEqual([len(f["places"][0][k]) for k in ("fw", "fc", "fp", "fw2", "fc2", "pw", "pc")],
+                         [16, 16, 16, 8, 8, 4, 4])
         w = json.loads(out.files["wind.json"])
         self.assertEqual(set(w), {"v", "made", "gen", "step", "t0", "knots", "src", "url", "maxKm", "places"})
         self.assertEqual(set(w["places"][0]), {"id", "la", "lo", "b", "l", "h"})
@@ -994,7 +997,9 @@ class PlacesTest(unittest.TestCase):
         # 全地点がいちばん長い値を持った時でも上限に入る。
         entries = [{"id": p["id"], "la": p["lat"], "lo": p["lon"], "t": NOW, "w": 9, "c": 100, "p": 123.4,
                     "tc": -40.5, "ws": 30.5, "wd": 359, "ls": 100.5, "ld": 359, "hs": 130.5, "hd": 359,
-                    "f0": NOW, "fw": [9] * 16, "fc": [-40] * 16}
+                    "f0": NOW, "fw": [9] * 16, "fc": [-40] * 16, "fp": [123.4] * 16,
+                    "fw2": [9] * 8, "fc2": [-40] * 8, "fp2": [123.4] * 8,
+                    "pw": [9] * 4, "pc": [-40] * 4, "pp": [123.4] * 4}
                    for p in self.places]
         self.assertLessEqual(len(bf.encode_feed(bf.make_feed(entries, NOW))), bf.MAX_FEED_BYTES)
         # 1回に全地点を順に聞いても(1件に0.6秒かかっても。実測は約0.4秒)、時間の枠に入る。速さは毎秒4回まで。
@@ -1013,6 +1018,135 @@ class PlacesTest(unittest.TestCase):
                                     lambda: now, log=lambda m: None)[1]
             total += stats.requests
         self.assertEqual(total, len(PLACES) * 8)
+
+
+class MoreAndPastTest(unittest.TestCase):
+    """予報の続き(fw2 fc2 fp2)と、過ぎた時の「今」の値(pw pc pp)。"""
+
+    H0 = HOUR0 // 3600
+
+    def run_at(self, hours, previous=None, **kw):
+        """NOW の hours 時間後に配る。気温は見分けられるように、時ごとに変える。"""
+        now = NOW + hours * 3600
+        get = lambda url, headers: met_answer(json.dumps(reply(place_in(url), now, temp=10 + 5 * hours, **kw)).encode())
+        cache = {}
+        out = build(previous=previous, now=now, get=get, cache=cache, force=True)
+        return raw_of(out), feed_of(out)["places"][0]
+
+    def test_more_hours(self):
+        r = record()
+        r["hours"][16 + 1][metno.TEMP], r["hours"][23 + 1][metno.TEMP] = 30.4, -7.5
+        e = bf.parse_location(r, PLACES[0], NOW)
+        self.assertEqual((len(e["fw"]), len(e["fw2"]), len(e["fc2"])), (16, 8, 8))
+        self.assertEqual((e["fc2"][0], e["fc2"][-1]), (30, -7))   # fw2[0] は f0 の16時間後
+        self.assertNotIn("fp2", e)                                 # 雪が無ければ出さない
+        bf.check_entry(e)
+
+    def test_more_precipitation_only_with_snow(self):
+        r = record()
+        r["hours"][18 + 1][metno.SYMBOL], r["hours"][18 + 1][metno.PRECIP] = "snow", 2.5
+        e = bf.parse_location(r, PLACES[0], NOW)
+        self.assertEqual((e["fw2"][2], e["fp2"]), (cv.SNOW, [0, 0, 2.5, 0, 0, 0, 0, 0]))
+        bf.check_entry(e)
+
+    def test_short_record_has_no_more(self):
+        r = record()
+        del r["hours"][20:]
+        e = bf.parse_location(r, PLACES[0], NOW)
+        self.assertEqual(len(e["fw"]), 16)
+        self.assertFalse({"fw2", "fc2", "fp2"} & e.keys())
+
+    def test_past_is_what_was_published(self):
+        raw, p = self.run_at(0)
+        self.assertEqual((p["pw"], p["pc"]), ([0, 0, 0, p["w"]], [None, None, None, 10]))   # 新しい地点
+        temps = [10]
+        for hours in (1, 2, 3, 4):
+            raw, p = self.run_at(hours, previous=raw)
+            temps.append(common.round_half_up(p["tc"]))
+            self.assertEqual(p["pc"], ([None] * 4 + temps)[-4:])
+        self.assertTrue(all(w for w in p["pw"]))
+
+    def test_gap_is_empty_not_filled(self):
+        raw, first = self.run_at(0)
+        raw, p = self.run_at(2, previous=raw)          # 1時間ぬけた
+        self.assertEqual(p["pw"][:2] + [p["pw"][2]], [0, first["w"], 0])
+        self.assertEqual(p["pc"][2], None)
+        _, p = self.run_at(7, previous=raw)            # 長く空いた
+        self.assertEqual(p["pw"][:3], [0, 0, 0])
+
+    def test_first_publication_of_the_hour_is_kept(self):
+        raw, first = self.run_at(0)
+        raw2, second = self.run_at(0.5, previous=raw)  # 同じ時のうちの2回目
+        self.assertNotEqual(round(second["tc"]), round(first["tc"]))
+        self.assertEqual(second["pc"], first["pc"])
+
+    def test_previous_without_past(self):
+        """足す前の配信からは、その時の「今」の値を1つ引き継ぐ。"""
+        raw, first = self.run_at(0)
+        old = json.loads(raw)
+        for e in old["places"]:
+            for key in ("pw", "pc", "fw2", "fc2"):
+                del e[key]
+        _, p = self.run_at(1, previous=json.dumps(old).encode())
+        self.assertEqual(p["pw"], [0, 0, first["w"], p["w"]])
+        self.assertEqual(p["pc"][2], 10)
+
+    def test_moved_place_does_not_inherit(self):
+        raw, _ = self.run_at(0)
+        old = json.loads(raw)
+        old["places"][0]["la"] += 1
+        _, p = self.run_at(1, previous=json.dumps(old).encode())
+        self.assertEqual(p["pw"][:3], [0, 0, 0])
+
+    def test_broken_extras_are_dropped_not_the_place(self):
+        raw, _ = self.run_at(0)
+        old = json.loads(raw)
+        old["places"][0]["pw"] = [1]
+        old["places"][0]["fc2"] = "x"
+        found = bf.parse_previous(json.dumps(old).encode(), lambda m: None)["places"]["tokyo"]
+        self.assertFalse({"pw", "pc", "fw2", "fc2"} & found.keys())
+        self.assertEqual(len(found["fw"]), 16)
+
+    def test_extra_check(self):
+        e = bf.parse_location(record(), PLACES[0], NOW)
+        bf.add_past(e, None)
+        bf.check_entry(e)
+        for bad in (dict(e, pw=[0, 0, 0]), dict(e, pw=[0, 0, 0, 10]), dict(e, pc=[1, None, None, 12]),
+                    dict(e, pc=[None] * 4), dict(e, pp=[0, 0, 0, -1]), dict(e, fw2=[1] * 9),
+                    dict(e, fc2=[1] * 7), dict(e, fp2=[0] * 7), {k: v for k, v in e.items() if k != "fc2"}):
+            with self.assertRaises(bf.Invalid):
+                bf.check_entry(bad)
+
+    def test_snow_in_the_past_keeps_the_amount(self):
+        raw, p = self.run_at(0, symbol="snow", precip=2.4)
+        self.assertEqual((p["pw"][3], p["pp"]), (cv.SNOW, [0, 0, 0, 2.4]))
+        _, p = self.run_at(1, previous=raw)
+        self.assertEqual(p["pp"], [0, 0, 2.4, 0])
+
+    def test_reader_fills_six_ahead_at_any_hour(self):
+        """どの時差で、配信が6時間近く古くても、先の6枠が埋まる。過ぎた枠は今より前の3時間以内。"""
+        e = bf.parse_location(record(), PLACES[0], NOW)
+        bf.add_past(e, None)
+        for offset in (0, 1, 2, 9, -3.5, 5.5, 5.75, 12.75, -11):
+            for minutes in range(0, 6 * 60 - 1, 7):
+                now = e["t"] + minutes * 60
+                t = reader.timeline(e, now, offset)
+                self.assertEqual(len(t["ahead"]), 6, (offset, minutes))
+                self.assertEqual(len(reader.timeline(e, now, offset)["ahead"]), 6)
+                before = t["past"][0]
+                self.assertTrue(now - 3 * 3600 <= before <= now, (offset, minutes))
+                self.assertEqual(t["ahead"][0][0] - before, 3 * 3600)
+                self.assertEqual(int((before + offset * 3600) // 3600) % 3, 0)
+
+    def test_reader_past(self):
+        place = {"t": HOUR0 + 900, "pw": [1, 2, 0, 4], "pc": [10, 11, None, 13]}
+        self.assertEqual(reader.past_value(place, HOUR0), (4, 13, None))
+        self.assertEqual(reader.past_value(place, HOUR0 + 3600), (4, 13, None))      # まだ無ければ1時間前
+        self.assertIsNone(reader.past_value(place, HOUR0 + 2 * 3600))                 # 空きすぎ
+        self.assertEqual(reader.past_value(place, HOUR0 - 3600), (2, 11, None))       # その時が抜けたら1時間前
+        self.assertEqual(reader.past_value(place, HOUR0 - 3 * 3600 + 1800), (1, 10, None))
+        self.assertIsNone(reader.past_value(place, HOUR0 - 4 * 3600))
+        self.assertIsNone(reader.past_value({"t": HOUR0}, HOUR0))                     # 足す前の配信
 
 
 class ReaderTest(unittest.TestCase):

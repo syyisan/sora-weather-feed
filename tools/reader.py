@@ -44,6 +44,48 @@ def pick(feed, lat, lon, now):
             "cloud": cloud, "forecast": slots, "wind": surface, "wind_low": low, "wind_high": high}
 
 
+# ---- 過ぎた1枠と先の枠(3時間ごと) ----
+
+def first_index(now, f0, utc_offset_hours):
+    """今より後で、その土地の時計が 0・3…21 時になる最初の予報の番号(RealSoraRules.FirstForecastIndex と同じ)。"""
+    i = max(int((now - f0) // STEP_SEC) + 1, 0)
+    for k in range(3):
+        local = f0 + (i + k) * STEP_SEC + utc_offset_hours * 3600
+        if int(local // 3600) % 24 % 3 == 0:
+            return i + k
+    return i
+
+
+def past_value(place, t):
+    """時刻 t に配った「今」の値 (天候, 気温, 降水か None)。無ければ None。
+
+    t を含む時(UTC)の値。その時の配信がまだ無ければ、1時間前の値。
+    """
+    pw = place.get("pw")
+    if not pw:
+        return None
+    hour = int(t // 3600)
+    for h in (hour, hour - 1):
+        k = len(pw) - 1 + h - place["t"] // 3600
+        if 0 <= k < len(pw) and pw[k] != 0:
+            return pw[k], place["pc"][k], place["pp"][k] if "pp" in place else None
+    return None
+
+
+def timeline(place, now, utc_offset_hours, ahead=6):
+    """過ぎた1枠と先の枠。{"past": (時刻, 天候, 気温) か (時刻, None, None), "ahead": [(時刻, 天候, 気温)…]}。
+
+    予報は fw に fw2 を続けて読む(fw2 が無い配信は、先の枠が少なくなる)。過ぎた枠は予報から作らない。
+    """
+    fw = place["fw"] + place.get("fw2", [])
+    fc = place["fc"] + place.get("fc2", [])
+    f0 = place["f0"]
+    first = first_index(now, f0, utc_offset_hours)
+    slots = [(f0 + i * STEP_SEC, fw[i], fc[i]) for i in range(first, len(fw), SHOW_EVERY)][:ahead]
+    before = f0 + (first - SHOW_EVERY) * STEP_SEC
+    value = past_value(place, before)
+    return {"past": (before, value[0], value[1]) if value else (before, None, None), "ahead": slots}
+
 # ---- 風(wind.json) ----
 
 # 風速の区切り(wind.json の knots)ごとの、雲の速さ(m/s)。ここは配信ではなく読む側の定数。

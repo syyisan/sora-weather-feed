@@ -38,11 +38,15 @@ MET_WIND_FACTOR = 0.7        # MET の地上の風は実測より強く出るの
 NOW_STEP_SEC = 900           # 「今」の値の時刻の刻み。前後の1時間の値から寄せる。
 MAX_PLACE_ERROR_KM = 10      # 応答の座標は、聞いた座標とほぼ同じになる
 FORECAST_SLOTS = 16          # 1時間ごと。読む側が 3時間おきに 4つ選ぶ。
+# 後で足した欄。fw2・fc2・fp2 は予報の続き(f0 の16時間後から8個)で、読む側が先の6枠を、
+# 配信が古くても(6時間まで)埋められる長さ。pw・pc・pp は過ぎた時の「今」の値(1時間ごとに4つ)。
+MORE_SLOTS = 8
+PAST_HOURS = 4
 MAX_AGE_SEC = 6 * 3600       # これより古い地点の値は使わない。
 ALERT_AGE_SEC = 3 * 3600     # 全部失敗した時、前の配信がこれより古ければ異常終了する。
 UPSTREAM_MAX_SKEW_SEC = 3 * 3600
 MIN_USABLE_RATIO = 0.6       # 使える地点がこの割合より少なければ配らない。
-MAX_FEED_BYTES = 200_000     # 360地点で約100KB。超えたら作りを見直す
+MAX_FEED_BYTES = 300_000     # 360地点で約130KB(雨や雪が多いと増える)。超えたら作りを見直す
 MAX_PREVIOUS_BYTES = 1_000_000
 # 地磁気の Kp 指数(実測と3日先までの予報)。NOAA SWPC の物は米国政府の公有。
 KP_URL = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json"
@@ -107,7 +111,10 @@ def parse_location(record, place, now, upper=None, surface=None):
         raise Invalid(label + ": 知らない天気の記号です: %r" % (here[metno.SYMBOL],))
 
     codes, temps, rains = [], [], []
-    for n, row in enumerate(hours[i + 1:i + 1 + FORECAST_SLOTS], 1):
+    ahead = hours[i + 1:i + 1 + FORECAST_SLOTS + MORE_SLOTS]
+    if len(ahead) < FORECAST_SLOTS + MORE_SLOTS:  # 続きがそろわない時は、続きを出さない
+        ahead = ahead[:FORECAST_SLOTS]
+    for n, row in enumerate(ahead, 1):
         if row[metno.T] != here[metno.T] + n * 3600:
             raise Invalid(label + ": 予報の時刻が1時間おきではありません")
         codes.append(convert.classify(row[metno.SYMBOL], row[metno.PRECIP]))
@@ -141,10 +148,14 @@ def parse_location(record, place, now, upper=None, surface=None):
         "ws": _short(wind_speed),
         "wd": _round_half_up(wind_from) % 360,
         "f0": after[metno.T],
-        "fw": codes,
-        "fc": temps,
-        "fp": rains,
+        "fw": codes[:FORECAST_SLOTS],
+        "fc": temps[:FORECAST_SLOTS],
+        "fp": rains[:FORECAST_SLOTS],
     }
+    if len(codes) > FORECAST_SLOTS:
+        entry["fw2"], entry["fc2"] = codes[FORECAST_SLOTS:], temps[FORECAST_SLOTS:]
+        if convert.SNOW in entry["fw2"]:  # 降水の量は、雪と大雪を分けるためだけに要る
+            entry["fp2"] = rains[FORECAST_SLOTS:]
     uv = upper.at(label, t) if upper else None
     if uv:  # 上空の風が無くても、地点は捨てない(読む側は地上の風で代える)
         elevation = record.get("alt")
@@ -283,6 +294,80 @@ def check_entry(e):
             raise Invalid(label + ": 予報の降水の数が違います")
         for a in e["fp"]:
             _number(a, 0, 10000, label + " fp")
+    check_more(e)
+    check_past(e)
+
+
+def _list(e, key, count):
+    v = e.get(key)
+    if not isinstance(v, list) or len(v) != count:
+        raise Invalid("%s: %s の数が違います" % (e["id"], key))
+    return v
+
+
+def check_more(e):
+    """予報の続き。fw2 と fc2 はそろって有るか無いか。fp2 はそのうちの一部だけにある。"""
+    if not {"fw2", "fc2", "fp2"} & e.keys():
+        return
+    for w in _list(e, "fw2", MORE_SLOTS):
+        _integer(w, 0, convert.SNOW, e["id"] + " fw2")
+    for c in _list(e, "fc2", MORE_SLOTS):
+        _integer(c, -100, 70, e["id"] + " fc2")
+    if "fp2" in e:
+        for a in _list(e, "fp2", MORE_SLOTS):
+            _number(a, 0, 10000, e["id"] + " fp2")
+
+
+def check_past(e):
+    """過ぎた時の値。pw が 0 の枠は「無し」で、pc は null。pp は雪の枠がある時だけ。"""
+    if not {"pw", "pc", "pp"} & e.keys():
+        return
+    pw = _list(e, "pw", PAST_HOURS)
+    for w, c in zip(pw, _list(e, "pc", PAST_HOURS)):
+        if _integer(w, 0, convert.SNOW, e["id"] + " pw") == convert.UNKNOWN:
+            if c is not None:
+                raise Invalid(e["id"] + ": 無い枠に気温があります")
+        else:
+            _integer(c, -100, 70, e["id"] + " pc")
+    if "pp" in e:
+        for a in _list(e, "pp", PAST_HOURS):
+            _number(a, 0, 10000, e["id"] + " pp")
+
+
+def add_past(entry, old):
+    """entry(今回の値)に、過ぎた時の「今」の値を足す。
+
+    予報ではなく、その時に配った値だけを使う。1時間に1つで、同じ時に2回配った時は初めの方。
+    枠は entry の t を含む時までの4つ(UTC の時)。配れなかった時の枠は「無し」。
+    """
+    hour = entry["t"] // 3600
+    seen = {}  # UTC の時 → (天候, 気温, 降水)
+    if old and old["la"] == entry["la"] and old["lo"] == entry["lo"] and old["t"] <= entry["t"]:
+        then = old["t"] // 3600
+        if "pw" in old:
+            for i, w in enumerate(old["pw"]):
+                if w != convert.UNKNOWN:
+                    seen[then - (PAST_HOURS - 1) + i] = (w, old["pc"][i], old["pp"][i] if "pp" in old else 0)
+        seen.setdefault(then, (old["w"], _round_half_up(old["tc"]), old["p"]))
+    seen.setdefault(hour, (entry["w"], _round_half_up(entry["tc"]), entry["p"]))
+    rows = [seen.get(h, (convert.UNKNOWN, None, 0)) for h in range(hour - PAST_HOURS + 1, hour + 1)]
+    entry["pw"] = [r[0] for r in rows]
+    entry["pc"] = [r[1] for r in rows]
+    if convert.SNOW in entry["pw"]:
+        entry["pp"] = [r[2] if r[0] == convert.SNOW else 0 for r in rows]
+
+
+def drop_bad_extras(e, log):
+    """前の配信の、予報の続きか過ぎた値がこわれていれば、その欄だけを捨てる。"""
+    if not isinstance(e, dict) or not isinstance(e.get("id"), str):
+        return
+    for check, keys in ((check_more, ("fw2", "fc2", "fp2")), (check_past, ("pw", "pc", "pp"))):
+        try:
+            check(e)
+        except Invalid as err:
+            log("前の配信の欄を捨てます: %s" % err)
+            for key in keys:
+                e.pop(key, None)
 
 
 def parse_previous(raw, log=print):
@@ -297,6 +382,7 @@ def parse_previous(raw, log=print):
         entries = {}
         for e in feed["places"]:
             try:
+                drop_bad_extras(e, log)
                 check_entry(e)
                 entries[e["id"]] = e
             except Invalid as err:
@@ -463,6 +549,8 @@ def build(places, weather=ABSENT, wind_published=ABSENT, wind_state=ABSENT, now_
         met.requests, met.not_modified, met.cached, met.failed, cycle(upper), cycle(surface))
 
     fresh = parse_each(places, records, lambda item, place: parse_location(item, place, now, upper, surface), log)
+    for pid, entry in fresh.items():
+        add_past(entry, previous["places"].get(pid) if previous else None)
     entries, out.carried, out.missing = merge(places, fresh, previous, now)
     out.fresh = len(fresh)
     new_weather = None
