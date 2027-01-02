@@ -10,6 +10,7 @@ import datetime
 import json
 import math
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -1480,6 +1481,86 @@ def damp_get(now=NOW, **kw):
             row["data"]["instant"]["details"]["relative_humidity"] = 95
         return met_answer(json.dumps(doc).encode(), now)
     return get
+
+
+class TimeLimitTest(unittest.TestCase):
+    """時間切れを全部足した最悪が、workflow の上限に収まる(偽の時計。通信は毎回、時間切れの長さだけ掛かる)。"""
+
+    # build() の外で掛かる分: 公開中の2つのファイル(30秒ずつ)、wind-state の ls-remote と fetch(60秒ずつ)
+    BEFORE = 30 * 2 + 60 * 2
+    # 準備と検査(実測 約30秒)、GRIB の展開と組み立て、置き場と成果物の保存
+    AROUND = 60 + 60 + 60
+
+    def setUp(self):
+        self.t = 0.0
+
+    def clock(self):
+        return self.t
+
+    def takes(self, seconds, result=None):
+        def call(*args, **kw):
+            self.t += seconds
+            if result is None:
+                raise urllib.error.URLError("timeout")
+            return result(*args, **kw)
+        return call
+
+    def sleep(self, seconds):
+        self.t += seconds
+
+    def run_slow(self, cache=None, gfs_get=None, **kw):
+        places = [{"id": "p%02d" % i, "lat": 30 + i * 0.5, "lon": 100} for i in range(40)]
+        logs = []
+        with mock.patch.object(metno.random, "uniform", lambda a, b: b):
+            out = bf.build(places, cache={} if cache is None else cache, now_fn=lambda: NOW, jitter=90,
+                           get=self.takes(metno.TIMEOUT_SEC, ok_get), sleep=self.sleep, clock=self.clock,
+                           gfs_get=gfs_get or self.takes(gfs.TIMEOUT_SEC, FakeGfs()), log=logs.append,
+                           kp_get=self.takes(30), ovation_get=self.takes(bf.OVATION_SECONDS + 30), **kw)
+        return out, logs
+
+    def limit(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "publish.yml"), encoding="utf-8") as f:
+            text = f.read()
+        build_job = text[text.index("\n  build:"):text.index("\n  deploy:")]
+        return int(re.search(r"timeout-minutes: (\d+)", build_job).group(1)) * 60
+
+    def test_all_timeouts_fit_in_the_job(self):
+        self.run_slow()
+        met = metno.DEADLINE_SEC + 2 * metno.TIMEOUT_SEC + metno.RETRY_WAIT  # 最後の1地点ぶん超える
+        gfs_part = gfs.TOTAL_SEC + gfs.TIMEOUT_SEC
+        self.assertLessEqual(self.t, met + gfs_part + 30 + bf.OVATION_SECONDS + 30)
+        self.assertLessEqual(self.BEFORE + met + gfs_part + 30 + bf.OVATION_SECONDS + 30 + self.AROUND, self.limit())
+
+    def test_gfs_shares_one_budget(self):
+        """上空が持ち時間を使い切ったら、後の2つは要求を出さない。前に取った周期があれば使う。"""
+        fake = FakeGfs()
+
+        def slow(url, limit, byte_range=None):
+            self.t += 45
+            return fake(url, limit, byte_range)
+
+        self.t = 0.0
+        got = gfs.load_all(PLACES, {}, lambda: NOW, slow, lambda m: None, self.clock)
+        self.assertEqual(got, (None, None, None))
+        self.assertLessEqual(self.t, gfs.TOTAL_SEC + 45)
+
+        cache = {}
+        self.assertNotIn(None, gfs.load_all(PLACES, cache, lambda: NOW, FakeGfs(), lambda m: None, self.clock))
+        self.t, later = 0.0, NOW + 6 * 3600
+        upper, surface, sight = gfs.load_all(PLACES, cache, lambda: later, slow, lambda m: None, self.clock)
+        self.assertTrue(upper and surface and sight)
+        self.assertLessEqual(self.t, gfs.TOTAL_SEC + 45)
+        self.assertEqual(sight.cycle, cache["gfsvis"]["cycle"])
+
+    def test_visibility_has_its_own_cap(self):
+        fake = FakeGfs()
+
+        def slow(url, limit, byte_range=None):
+            self.t += 25
+            return fake(url, limit, byte_range)
+
+        self.assertIsNone(gfs.load_visibility(PLACES, {}, NOW, slow, lambda m: None, self.clock))
+        self.assertLessEqual(self.t, gfs.VISIBILITY_DEADLINE_SEC + 25)
 
 
 class SkyTest(unittest.TestCase):

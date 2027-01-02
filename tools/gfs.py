@@ -38,7 +38,8 @@ SURFACE_WANTED = (("UGRD", "10 m above ground"), ("VGRD", "10 m above ground"))
 LAND_WANTED = ("LAND", "surface")
 VISIBILITY_WANTED = ("VIS", "surface")
 MAX_VISIBILITY_M = 100_000     # 模型の最大は約24km。これを超える値は、こわれていると見る
-VISIBILITY_DEADLINE_SEC = 90
+VISIBILITY_DEADLINE_SEC = 60
+TOTAL_SEC = 180                # 3種類(上空・地上・視程)で分け合う持ち時間。この順に使う
 # (分野, 分類, 項目, 面の種類) → 名前
 NAMES = {(0, 2, 2, 100): "UGRD", (0, 2, 3, 100): "VGRD", (0, 2, 2, 103): "UGRD", (0, 2, 3, 103): "VGRD",
          (2, 0, 0, 1): "LAND", (0, 19, 0, 1): "VIS"}
@@ -386,29 +387,56 @@ def _latest(places, cache, name, needed, fetch, now, min_ahead, deadline, log, c
     return None
 
 
+def _until(get, cap, end, clock):
+    """cap 秒(と、分け合う持ち時間の終わり end)を過ぎたら、次の要求を出さない get。
+
+    超えるのは、出した後の要求1つぶんだけになる。
+    """
+    stop = clock() + cap
+    if end is not None:
+        stop = min(stop, end)
+
+    def limited(*args):
+        if clock() >= stop:
+            raise Invalid("時間切れです")
+        return get(*args)
+
+    return limited
+
+
 def _times(first, last):
     return range(first // STEP_SEC * STEP_SEC, -(-last // STEP_SEC) * STEP_SEC + 1, STEP_SEC)
 
 
-def load(places, cache, now, get=http_get, log=print, clock=time.monotonic):
+def load(places, cache, now, get=http_get, log=print, clock=time.monotonic, end=None):
     """上空の風。"""
     now = int(now)
+    get = _until(get, DEADLINE_SEC, end, clock)
     return _latest(places, cache, "gfs", _times(now - PAST_SEC, now + AHEAD_SEC),
                    lambda cycle, hour: fetch_step(cycle, hour, places, get),
                    now, MIN_AHEAD_SEC, DEADLINE_SEC, log, clock)
 
 
-def load_visibility(places, cache, now, get=http_get, log=print, clock=time.monotonic):
+def load_visibility(places, cache, now, get=http_get, log=print, clock=time.monotonic, end=None):
     """地表の視程。風とは別の置き場なので、こちらが取れなくても風は作れる(逆も同じ)。"""
     now = int(now)
+    get = _until(get, VISIBILITY_DEADLINE_SEC, end, clock)
     return _latest(places, cache, "gfsvis", _times(now, now + SURFACE_AHEAD_SEC),
                    lambda cycle, hour: fetch_visibility_step(cycle, hour, places, get),
                    now, 0, VISIBILITY_DEADLINE_SEC, lambda m: log("視程: " + m), clock)
 
 
-def load_surface(places, cache, now, get=http_get, log=print, clock=time.monotonic):
+def load_all(places, cache, now_fn, get=http_get, log=print, clock=time.monotonic):
+    """(上空の風, 地上の風, 視程)。取れない物は None。合わせて TOTAL_SEC を過ぎたら、次の要求を出さない。"""
+    end = clock() + TOTAL_SEC
+    return tuple(one(places, cache, now_fn(), get, log, clock, end)
+                 for one in (load, load_surface, load_visibility))
+
+
+def load_surface(places, cache, now, get=http_get, log=print, clock=time.monotonic, end=None):
     """地上の風。"""
     now = int(now)
+    get = _until(get, SURFACE_DEADLINE_SEC, end, clock)
     return _latest(places, cache, "gfs10", _times(now, now + SURFACE_AHEAD_SEC),
                    lambda cycle, hour: fetch_surface_step(cycle, hour, places, cache, get),
                    now, 0, SURFACE_DEADLINE_SEC, log, clock)

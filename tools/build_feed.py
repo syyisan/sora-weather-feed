@@ -716,7 +716,7 @@ def build_wind(out, places, records, upper, cache, state_source, published_sourc
 def build(places, weather=ABSENT, wind_published=ABSENT, wind_state=ABSENT, now_fn=time.time,
           get=metno.http_get, sleep=time.sleep, min_age=0, force=False, reset_wind=False, log=print,
           gfs_get=gfs.http_get, cache=None, jitter=0,
-          kp_get=None, ovation_get=None):
+          kp_get=None, ovation_get=None, clock=time.monotonic):
     """weather, wind_published, wind_state は前の物の (status, raw)。cache は取得の置き場(書き換える)。"""
     status, weather_raw = weather
     previous = parse_previous(weather_raw, log) if status == "found" else None
@@ -728,10 +728,8 @@ def build(places, weather=ABSENT, wind_published=ABSENT, wind_state=ABSENT, now_
 
     out = Outcome("skip")
     cache = {} if cache is None else cache
-    records, met = metno.fetch_all(places, cache, get, sleep, now_fn, log, jitter=jitter)
-    upper = gfs.load(places, cache, now_fn(), gfs_get, log)
-    surface = gfs.load_surface(places, cache, now_fn(), gfs_get, log)
-    sight = gfs.load_visibility(places, cache, now_fn(), gfs_get, log)
+    records, met = metno.fetch_all(places, cache, get, sleep, now_fn, log, jitter=jitter, clock=clock)
+    upper, surface, sight = gfs.load_all(places, cache, now_fn, gfs_get, log, clock)
     now = now_fn()
     out.alert = met.alert
     cycle = lambda g: time.strftime("%d日%H時の周期", time.gmtime(g.cycle)) if g else "なし"
