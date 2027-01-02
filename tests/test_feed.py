@@ -967,32 +967,18 @@ class PlacesTest(unittest.TestCase):
         self.places = bf.load_places(os.path.join(ROOT, "places.json"))
 
     def test_count_and_required(self):
-        self.assertTrue(362 <= len(self.places) <= 400)
+        self.assertTrue(564 <= len(self.places) <= 650)
         ids = {p["id"] for p in self.places}
         need = ("sapporo tokyo osaka naha seoul taipei beijing singapore sydney dubai cairo paris london "
-                "reykjavik new_york los_angeles honolulu sao_paulo").split()
+                "reykjavik new_york los_angeles honolulu sao_paulo quito tel_aviv").split()
         self.assertEqual(set(need) - ids, set())
 
-    def test_first_160_are_unchanged(self):
-        # 今ある地点の id・並び・位置は変えない(読む側の風の積み上げが、id ごとに続いている)。
-        old = [[p["id"], p["name"], p["lat"], p["lon"]] for p in self.places[:160]]
+    def test_kept_places_are_unchanged(self):
+        # 2027-01 の選び直し: 日本を減らし首都などを足した。残した地点の id・並び・位置は変えない
+        # (読む側の風の積み上げが、id ごとに続いている)。
+        old = [[p["id"], p["name"], p["lat"], p["lon"], p.get("alt")] for p in self.places[:320]]
         text = json.dumps(old, ensure_ascii=False, separators=(",", ":"))
-        self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(), "d84175e9efb16ad4592f24d039cf29fe5bd769ace683e6c8d1cfca66b7dabe9d")
-
-    def test_first_360_are_unchanged(self):
-        old = [[p["id"], p["name"], p["lat"], p["lon"], p.get("alt")] for p in self.places[:360]]
-        text = json.dumps(old, ensure_ascii=False, separators=(",", ":"))
-        self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(), "709d02bce72168322893e75afef24c22f0f37bffd44aebcfda42c08242dca32e")
-
-    def test_hokkaido_picks_the_nearest_place(self):
-        entries = [bf.parse_location(record(p), p, NOW) for p in self.places]
-        feed = bf.make_feed(entries, NOW)
-        towns = {"asahikawa": [(43.76, 142.37), (43.34, 142.38), (44.36, 142.46)],   # 旭川・富良野・名寄
-                 "obihiro": [(42.92, 143.20), (42.98, 144.38), (42.30, 143.31)],     # 帯広・釧路・広尾
-                 "sapporo": [(43.06, 141.35), (43.19, 141.00), (42.63, 141.61)]}  # 札幌・小樽・苫小牧
-        for pid, points in towns.items():
-            for lat, lon in points:
-                self.assertEqual(reader.pick(feed, lat, lon, NOW)["id"], pid, (lat, lon))
+        self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(), "6dfba569cd21eb46f044efd7aee4f03b87a9cb42158446bac7696d585fc2d964")
 
     def test_altitude_is_sent_only_where_given(self):
         plain = {"id": "a", "lat": 72.58, "lon": -38.46}
@@ -1023,8 +1009,11 @@ class PlacesTest(unittest.TestCase):
                     "rh": 100, "rh3": [100] * 4, "fwind": [1599] * 24, "pwind": [1599] * 4}
                    for p in self.places]
         self.assertLessEqual(len(bf.encode_feed(bf.make_feed(entries, NOW))), bf.MAX_FEED_BYTES)
-        # 1回に全地点を順に聞いても(1件に0.6秒かかっても。実測は約0.4秒)、時間の枠に入る。速さは毎秒4回まで。
-        self.assertLess(len(self.places) * (metno.REQUEST_INTERVAL + 0.6), metno.DEADLINE_SEC)
+        # 564地点: 1件に0.6秒かかる時(実測は約0.4秒)、置き場が空でも1回目で配れる割合は取れ、2回(30分)で全地点。
+        # ふだんは3時間たった地点だけ聞くので、1回は全体の6分の1ほど。速さは毎秒4回まで。
+        per = metno.REQUEST_INTERVAL + 0.6
+        self.assertGreater(metno.DEADLINE_SEC / per, len(self.places) * bf.MIN_USABLE_RATIO)
+        self.assertLess(len(self.places) * per, 2 * metno.DEADLINE_SEC)
         self.assertGreaterEqual(metno.REQUEST_INTERVAL, 0.25)
         self.assertGreaterEqual(metno.MIN_REFETCH_SEC, 3 * 3600)
         for p in self.places:
