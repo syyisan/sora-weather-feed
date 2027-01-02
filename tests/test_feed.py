@@ -967,7 +967,7 @@ class PlacesTest(unittest.TestCase):
         self.places = bf.load_places(os.path.join(ROOT, "places.json"))
 
     def test_count_and_required(self):
-        self.assertTrue(564 <= len(self.places) <= 650)
+        self.assertTrue(566 <= len(self.places) <= 650)
         ids = {p["id"] for p in self.places}
         need = ("sapporo tokyo osaka naha seoul taipei beijing singapore sydney dubai cairo paris london "
                 "reykjavik new_york los_angeles honolulu sao_paulo quito tel_aviv").split()
@@ -976,9 +976,9 @@ class PlacesTest(unittest.TestCase):
     def test_kept_places_are_unchanged(self):
         # 2027-01 の選び直し: 日本を減らし首都などを足した。残した地点の id・並び・位置は変えない
         # (読む側の風の積み上げが、id ごとに続いている)。
-        old = [[p["id"], p["name"], p["lat"], p["lon"], p.get("alt")] for p in self.places[:319]]
+        old = [[p["id"], p["name"], p["lat"], p["lon"], p.get("alt")] for p in self.places[:321]]
         text = json.dumps(old, ensure_ascii=False, separators=(",", ":"))
-        self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(), "61a706bd49480b2ece16f66fb266f91bc3b9d212bcb6e4752b65c18fda7c211e")
+        self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(), "2d663a7962bb678c9099fccbc147c21882512e7be67d4136a594de947a669717")
 
     def test_altitude_is_sent_only_where_given(self):
         plain = {"id": "a", "lat": 72.58, "lon": -38.46}

@@ -318,6 +318,8 @@
   {"id": "as_sulayyil", "name": "アス・スライール", "lat": 20.46, "lon": 45.57},
   {"id": "tefe", "name": "テフェ", "lat": -3.36, "lon": -64.7},
   {"id": "cebu", "name": "セブ", "lat": 10.32, "lon": 123.9},
+  {"id": "asahikawa", "name": "旭川", "lat": 43.76, "lon": 142.37},
+  {"id": "obihiro", "name": "帯広", "lat": 42.92, "lon": 143.21},
   {"id": "wakkanai", "name": "稚内", "lat": 45.42, "lon": 141.67},
   {"id": "shiretoko", "name": "知床", "lat": 44.07, "lon": 144.99},
   {"id": "kushiro_shitsugen", "name": "釧路湿原", "lat": 43.11, "lon": 144.38},
