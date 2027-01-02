@@ -50,6 +50,9 @@ PAST_HOURS = 4
 # 湿度。rh は今、rh3 は予報の f0 から3時間おきの4個(f0 の9時間後まで)。
 # 予報の湿度を読むのは配信が古い時だけで、6時間より古い配信は使わないので、これで足りる。
 HUMID_SLOTS, HUMID_STEP = 4, 3
+# 予報の雲の量 fcc は、f0 から1時間おきの3個。今のワールドの読み口が使うのは、先の2つの節目ぶん
+# (f0 と f0+1時間の平均、f0+1時間と f0+2時間の平均)だけ。先の雲の量は xs にある。
+FCC_SLOTS = 3
 MAX_AGE_SEC = 6 * 3600       # これより古い地点の値は使わない。
 ALERT_AGE_SEC = 3 * 3600     # 全部失敗した時、前の配信がこれより古ければ異常終了する。
 UPSTREAM_MAX_SKEW_SEC = 3 * 3600
@@ -181,7 +184,7 @@ def parse_location(record, place, now, upper=None, surface=None, sight=None):
     if weather == convert.UNKNOWN:
         raise Invalid(label + ": 知らない天気の記号です: %r" % (here[metno.SYMBOL],))
 
-    codes, temps, rains, winds = [], [], [], []
+    codes, temps, rains, winds, clouds = [], [], [], [], []
     ahead = hours[i + 1:i + 1 + FORECAST_SLOTS + MORE_SLOTS]
     if len(ahead) < FORECAST_SLOTS + MORE_SLOTS:  # 続きがそろわない時は、続きを出さない
         ahead = ahead[:FORECAST_SLOTS]
@@ -191,6 +194,7 @@ def parse_location(record, place, now, upper=None, surface=None, sight=None):
         codes.append(convert.classify(row[metno.SYMBOL], row[metno.PRECIP]))
         temps.append(_round_half_up(_number(row[metno.TEMP], -100, 70, label + " 予報の気温")))
         rains.append(_short(row[metno.PRECIP]))
+        clouds.append(_round_half_up(row[metno.CLOUD]))
         winds.append(wind_code(*surface_wind(row[metno.SPEED], row[metno.FROM],
                                              surface.at(label, row[metno.T]) if surface else None)))
 
@@ -231,6 +235,7 @@ def parse_location(record, place, now, upper=None, surface=None, sight=None):
         "fw": codes[:FORECAST_SLOTS],
         "fc": temps[:FORECAST_SLOTS],
         "fp": rains[:FORECAST_SLOTS],
+        "fcc": clouds[:FCC_SLOTS],
         "fwind": winds,  # fw に fw2 を続けた物と同じ並び・同じ数
         "xs": NO_SKY * PAST_HOURS + "".join(x for x, _ in sky),  # 過ぎた枠は add_past が入れる
     }
@@ -397,6 +402,7 @@ def check_entry(e):
     check_humidity(e)
     check_forecast_wind(e)
     check_past_wind(e)
+    check_forecast_cloud(e)
     check_clouds(e)
     check_fog(e)
 
@@ -464,6 +470,13 @@ def check_past_wind(e):
     for a in _list(e, "pwind", PAST_HOURS):
         if a is not None:
             _integer(a, 0, MAX_WIND_CODE, e["id"] + " pwind")
+
+
+def check_forecast_cloud(e):
+    """予報の雲の量(%)。後で足した欄。"""
+    if "fcc" in e:
+        for v in _list(e, "fcc", FCC_SLOTS):
+            _integer(v, 0, 100, e["id"] + " fcc")
 
 
 def _check_slots(e, key, allowed):
@@ -537,7 +550,7 @@ def drop_bad_extras(e, log):
     for check, keys in ((check_more, ("fw2", "fc2", "fp2")), (check_past, ("pw", "pc", "pp")),
                         (check_humidity, ("rh", "rh3")),
                         (check_forecast_wind, ("fwind",)), (check_past_wind, ("pwind",)),
-                        (check_clouds, ("xs",)), (check_fog, ("gs",))):
+                        (check_forecast_cloud, ("fcc",)), (check_clouds, ("xs",)), (check_fog, ("gs",))):
         try:
             check(e)
         except Invalid as err:

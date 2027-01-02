@@ -759,13 +759,13 @@ class BuildTest(unittest.TestCase):
         self.assertFalse(out.alert)
 
     def test_shape_is_unchanged(self):
-        """公開中のワールドが読む形。今ある項目は減らさない・変えない(fp と fw2・fc2・pw・pc・pp・rh・rh3・fwind・pwind・xs・gs は後から足した欄)。"""
+        """公開中のワールドが読む形。今ある項目は減らさない・変えない(fp と fw2・fc2・pw・pc・pp・rh・rh3・fwind・pwind・xs・gs・fcc は後から足した欄)。"""
         out = build()
         f = feed_of(out)
         self.assertEqual(set(f), {"v", "made", "src", "url", "maxKm", "maxAge", "places"})
         self.assertEqual(set(f["places"][0]), {"id", "la", "lo", "t", "w", "c", "p", "tc", "ws", "wd",
                                                "ls", "ld", "hs", "hd", "f0", "fw", "fc", "fp",
-                                               "fw2", "fc2", "pw", "pc", "pp", "rh", "rh3", "fwind", "pwind", "xs"})
+                                               "fw2", "fc2", "pw", "pc", "pp", "rh", "rh3", "fwind", "pwind", "xs", "fcc"})
         self.assertEqual([len(f["places"][0][k]) for k in ("fw", "fc", "fp", "fw2", "fc2", "pw", "pc", "rh3", "fwind", "pwind")],
                          [16, 16, 16, 8, 8, 4, 4, 4, 24, 4])
         w = json.loads(out.files["wind.json"])
@@ -1407,8 +1407,12 @@ class ReaderTest(unittest.TestCase):
 
     def test_stale_uses_forecast(self):
         r = self.at(35.69, 139.69, now=NOW + 3 * 3600)
-        self.assertEqual((r["weather"], r["cloud"], r["temp"]), (cv.CLOUDY, None, 14))
+        self.assertEqual((r["weather"], r["cloud"], r["temp"]), (cv.CLOUDY, 90, 14))
         self.assertEqual([s[0] for s in r["forecast"]], [HOUR0 + h * 3600 for h in (4, 7, 10, 13)])
+        before = json.loads(json.dumps(self.feed))
+        for p in before["places"]:
+            del p["fcc"]                   # 足す前の配信は、雲の量が分からない
+        self.assertIsNone(self.at(35.69, 139.69, now=NOW + 3 * 3600, feed=before)["cloud"])
 
     def test_four_slots_until_expiry(self):
         for minutes in range(0, 6 * 60, 7):
@@ -1615,6 +1619,29 @@ class SkyTest(unittest.TestCase):
         bf.drop_bad_extras(broken, lambda m: None)
         self.assertFalse({"fw2", "xs", "gs"} & broken.keys())
         bf.check_entry(broken)
+
+    def test_forecast_cloud(self):
+        r = record()
+        for n, value in enumerate((0.0, 12.5, 99.6, 50.0), 1):   # r["hours"][0] が「今」の時
+            r["hours"][n][metno.CLOUD] = value
+        e = bf.parse_location(r, PLACES[0], NOW)
+        self.assertEqual(e["fcc"], [0, 13, 100])                   # f0 から1時間おきの3個
+        for bad in ([0, 13], [0, 13, 101], [0, 13, None], [0, 13.5, 100], "abc"):
+            broken = dict(e, fcc=bad)
+            with self.assertRaises(bf.Invalid):
+                bf.check_entry(broken)
+            bf.drop_bad_extras(broken, lambda m: None)
+            self.assertNotIn("fcc", broken)
+            self.assertIn("xs", broken)
+            bf.check_entry(broken)
+
+    def test_reader_uses_forecast_cloud_when_old(self):
+        f = feed_of(build())
+        p = f["places"][0]
+        p["fcc"] = [10, 20, 30]
+        got = reader.pick(f, p["la"], p["lo"], p["f0"] + 2 * 3600)
+        self.assertEqual(got["cloud"], 30)
+        self.assertIsNone(reader.pick(f, p["la"], p["lo"], p["f0"] + 4 * 3600)["cloud"])
 
     def test_rain_amount_in_the_further_hours(self):
         r = record()

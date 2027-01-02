@@ -31,7 +31,8 @@ def pick(feed, lat, lon, now):
     if now - best["t"] >= CURRENT_MAX_AGE_SEC:
         i = min(max(int((now - f0 + STEP_SEC // 2) // STEP_SEC), 0), len(fw) - 1)
         if fw[i] != 0:
-            weather, temp, cloud = fw[i], fc[i], None  # 雲量の予報は配らない
+            fcc = best.get("fcc", [])          # 予報の雲の量は先の3時間だけ。その先は xs の10分量
+            weather, temp, cloud = fw[i], fc[i], fcc[i] if i < len(fcc) else None
 
     # 相対湿度(%)。無ければ None。古い時は、予報の3時間おきの一番近い値
     humidity = best.get("rh")
