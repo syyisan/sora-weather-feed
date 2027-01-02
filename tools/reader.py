@@ -92,6 +92,46 @@ def timeline(place, now, utc_offset_hours, ahead=6):
     value = past_value(place, before)
     return {"past": (before, value[0], value[1]) if value else (before, None, None), "ahead": slots}
 
+# ---- 空の値(weather.json の xs・gs) ----
+# 枠の番号: 0〜3 = 過ぎた4時間(pw と同じ枠)、4 = 今、5〜 = fw に fw2 を続けた物。
+
+SKY_NOW = 4
+
+
+def forecast_slot(place, t):
+    """予報の枠の時刻 t(f0 から1時間おき)の枠の番号。無ければ None。"""
+    i = int((t - place["f0"]) // STEP_SEC)
+    return SKY_NOW + 1 + i if 0 <= i < len(place["fw"]) + len(place.get("fw2", [])) else None
+
+
+def _slot_weather(place, k):
+    if k < SKY_NOW:
+        return place["pw"][k] if "pw" in place else 0
+    if k == SKY_NOW:
+        return place["w"]
+    return (place["fw"] + place.get("fw2", []))[k - SKY_NOW - 1]
+
+
+def sky(place, k):
+    """枠 k の (雲量 0〜10, 降る物 0なし 1雨 2霙 3雪, 雷 0/1)。値が無ければ None(天候番号から作る)。"""
+    xs = place.get("xs")
+    if not xs or xs[k] == "!":
+        return None
+    n = ord(xs[k])
+    if n > 92:  # 配る側は \ を飛ばしている
+        n -= 1
+    q, cloud = divmod(n - 35, 11)
+    return cloud, q % 4, q // 4
+
+
+def fog(place, k):
+    """枠 k の霧の段 0〜8。gs が無い時は、霧の天候だけ 4。"""
+    gs = place.get("gs")
+    if gs:
+        return int(gs[k])
+    return 4 if _slot_weather(place, k) == 4 else 0
+
+
 # ---- 予報と過ぎた時の地上の風(weather.json の fwind・pwind) ----
 
 def surface_code(code):

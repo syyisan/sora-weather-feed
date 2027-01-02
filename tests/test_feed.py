@@ -124,16 +124,18 @@ def grib(cycle, hour, level, parameter, value, size=(gfs.NI, gfs.NJ), surface=10
 class FakeGfs:
     """偽の置き場。newest より新しい周期は 404。down の時は通信の失敗。"""
 
-    def __init__(self, upper=UPPER, newest=None, down=False, ground=GROUND, land=1.0):
+    def __init__(self, upper=UPPER, newest=None, down=False, ground=GROUND, land=1.0, visibility=24000.0):
         self.upper, self.newest, self.down = upper, newest, down
-        self.ground, self.land = ground, land
+        self.ground, self.land, self.visibility = ground, land, visibility
         self.urls = []
 
     def ground_fields(self, cycle, hour):
         speed, direction = self.ground
         a = math.radians(direction)
         size = gfs.SURFACE_GRID
-        return [("LAND", "surface", grib(cycle, hour, 0, 0, self.land, size, 1, 2, 0)),
+        seen = [] if self.visibility is None else [
+            ("VIS", "surface", grib(cycle, hour, 0, 0, self.visibility, size, 1, 0, 19))]
+        return seen + [("LAND", "surface", grib(cycle, hour, 0, 0, self.land, size, 1, 2, 0)),
                 ("UGRD", "10 m above ground", grib(cycle, hour, 10, 2, -speed * math.sin(a), size, 103)),
                 ("VGRD", "10 m above ground", grib(cycle, hour, 10, 3, -speed * math.cos(a), size, 103))]
 
@@ -757,13 +759,13 @@ class BuildTest(unittest.TestCase):
         self.assertFalse(out.alert)
 
     def test_shape_is_unchanged(self):
-        """公開中のワールドが読む形。今ある項目は減らさない・変えない(fp と fw2・fc2・pw・pc・rh・rh3・fwind・pwind は後から足した欄)。"""
+        """公開中のワールドが読む形。今ある項目は減らさない・変えない(fp と fw2・fc2・pw・pc・pp・rh・rh3・fwind・pwind・xs・gs は後から足した欄)。"""
         out = build()
         f = feed_of(out)
         self.assertEqual(set(f), {"v", "made", "src", "url", "maxKm", "maxAge", "places"})
         self.assertEqual(set(f["places"][0]), {"id", "la", "lo", "t", "w", "c", "p", "tc", "ws", "wd",
                                                "ls", "ld", "hs", "hd", "f0", "fw", "fc", "fp",
-                                               "fw2", "fc2", "pw", "pc", "rh", "rh3", "fwind", "pwind"})
+                                               "fw2", "fc2", "pw", "pc", "pp", "rh", "rh3", "fwind", "pwind", "xs"})
         self.assertEqual([len(f["places"][0][k]) for k in ("fw", "fc", "fp", "fw2", "fc2", "pw", "pc", "rh3", "fwind", "pwind")],
                          [16, 16, 16, 8, 8, 4, 4, 4, 24, 4])
         w = json.loads(out.files["wind.json"])
@@ -1135,11 +1137,11 @@ class MoreAndPastTest(unittest.TestCase):
             with self.assertRaises(bf.Invalid):
                 bf.check_entry(bad)
 
-    def test_snow_in_the_past_keeps_the_amount(self):
+    def test_past_keeps_the_amount(self):
         raw, p = self.run_at(0, symbol="snow", precip=2.4)
         self.assertEqual((p["pw"][3], p["pp"]), (cv.SNOW, [0, 0, 0, 2.4]))
         _, p = self.run_at(1, previous=raw)
-        self.assertEqual(p["pp"], [0, 0, 2.4, 0])
+        self.assertEqual(p["pp"], [0, 0, 2.4, 0.3])  # 雨の量も入る
 
     def test_reader_fills_six_ahead_at_any_hour(self):
         """どの時差で、配信が6時間近く古くても、先の6枠が埋まる。過ぎた枠は今より前の3時間以内。"""
@@ -1464,6 +1466,161 @@ class KpTest(unittest.TestCase):
         out = build(previous=before, kp_get=down)
         self.assertEqual(out.status, "publish")
         self.assertIn("kp", feed_of(out))
+
+
+def damp_get(now=NOW, **kw):
+    """湿度がずっと 95% の偽の MET。"""
+    def get(url, headers):
+        doc = reply(place_in(url), now, **kw)
+        for row in doc["properties"]["timeseries"]:
+            row["data"]["instant"]["details"]["relative_humidity"] = 95
+        return met_answer(json.dumps(doc).encode(), now)
+    return get
+
+
+class SkyTest(unittest.TestCase):
+    """xs(雲量・降る物・雷)と gs(霧の段)。"""
+
+    def test_every_value_reads_back_without_escapes(self):
+        seen = set()
+        for cloud in range(11):
+            for fall in range(4):
+                for thunder in (0, 1):
+                    c = bf.sky_char(cloud * 10, fall, thunder)
+                    self.assertEqual(reader.sky({"xs": c}, 0), (cloud, fall, thunder))
+                    self.assertEqual(json.dumps(c), '"%s"' % c)  # JSON で逃がす字を使わない
+                    seen.add(c)
+        self.assertEqual(len(seen), 88)
+        self.assertNotIn(bf.NO_SKY, seen)
+        self.assertEqual("".join(bf.sky_char(v, 0, 0) for v in (-1, 0, 4, 5, 100, 140)), "###$--")
+
+    def test_fog_level(self):
+        for visibility, level in ((24000, 0), (10000, 0), (9999, 1), (4999, 2), (1999, 3), (999, 4),
+                                  (499, 5), (199, 6), (99, 7), (49, 8), (1, 8), (None, 0)):
+            self.assertEqual(bf.fog_level(False, 0, 95, visibility), level, visibility)
+        self.assertEqual(bf.fog_level(False, 0.1, 95, 300), 0)    # 雨や雪で見えないのは霧にしない
+        self.assertEqual(bf.fog_level(False, 0, 89, 300), 0)      # 乾いた煙霧
+        self.assertEqual(bf.fog_level(False, 0, None, 300), 0)
+        self.assertEqual(bf.fog_level(True, 0, None, None), 4)    # 記号が霧なら、視程が無くても
+        self.assertEqual(bf.fog_level(True, 0, 60, 24000), 4)
+        self.assertEqual(bf.fog_level(True, 0.5, 99, 120), 6)
+
+    def test_precipitation_and_thunder_by_symbol(self):
+        for symbol, want in (("clearsky_day", (0, False)), ("fog", (0, False)), ("cloudy", (0, False)),
+                             ("lightrain", (1, False)), ("heavyrainshowersandthunder_night", (1, True)),
+                             ("lightssleetshowersandthunder_day", (2, True)), ("snowandthunder", (3, True)),
+                             ("heavysnowshowers_polartwilight", (3, False))):
+            self.assertEqual(cv.precipitation(symbol), want, symbol)
+        for bad in ("hail", "rain_noon", "", None, 1):
+            self.assertIsNone(cv.precipitation(bad), bad)
+
+    def test_slots(self):
+        r = record(cloud=90.0, precip=0.3, symbol="snowandthunder")
+        r["hours"][3][metno.SYMBOL], r["hours"][3][metno.CLOUD] = "fog", 100
+        r["hours"][20][metno.SYMBOL] = "hail"
+        e = bf.parse_location(r, PLACES[0], NOW)
+        self.assertEqual(len(e["xs"]), 29)
+        self.assertEqual(e["xs"][:4], "!!!!")
+        self.assertEqual(reader.sky(e, 4), (9, 3, 1))
+        self.assertEqual(reader.sky(e, reader.forecast_slot(e, HOUR0 + 3 * 3600)), (10, 0, 0))
+        self.assertEqual(reader.sky(e, reader.forecast_slot(e, HOUR0 + 2 * 3600)), (9, 0, 0))
+        self.assertIsNone(reader.sky(e, reader.forecast_slot(e, HOUR0 + 20 * 3600)))  # 知らない記号
+        self.assertEqual(e["gs"], "".join("4" if k == 7 else "0" for k in range(29)))
+        bf.check_entry(e)
+
+    def test_no_fog_no_key(self):
+        e = bf.parse_location(record(), PLACES[0], NOW)
+        self.assertNotIn("gs", e)
+        self.assertEqual(reader.fog(e, 4), 0)
+
+    def test_short_record_has_21_slots(self):
+        r = record()
+        del r["hours"][20:]
+        e = bf.parse_location(r, PLACES[0], NOW)
+        self.assertEqual(len(e["xs"]), 21)
+        bf.add_past(e, None)
+        bf.check_entry(e)
+
+    def test_visibility_from_gfs(self):
+        f = feed_of(build(gfs_get=FakeGfs(visibility=300.0), get=damp_get(precip=0.0)))
+        p = f["places"][0]
+        self.assertEqual((reader.fog(p, 4), reader.fog(p, 5)), (5, 5))
+        self.assertEqual(p["gs"], "000" + "5" * 26)  # 過ぎた枠は、配った時の値だけ
+        out = build(gfs_get=FakeGfs(visibility=300.0), get=damp_get())
+        self.assertEqual(reader.fog(feed_of(out)["places"][0], 4), 0)  # 雨が降っている
+
+    def test_visibility_failure_does_not_touch_wind(self):
+        for gfs_get in (FakeGfs(visibility=None), FakeGfs(visibility=float("nan")), FakeGfs(visibility=-5.0),
+                        FakeGfs(visibility=1e9)):
+            cache = {}
+            out = build(gfs_get=gfs_get, cache=cache)
+            self.assertEqual((out.status, out.wind, out.alert), ("publish", "first", False))
+            self.assertIn("視程 なし", out.note)
+            self.assertNotIn("gfsvis", cache)
+            p = feed_of(out)["places"][0]
+            self.assertEqual(len(p["xs"]), 29)
+            self.assertNotIn("gs", p)
+            self.assertIn("ls", p)
+
+    def test_visibility_down_uses_saved_cycle(self):
+        cache = {}
+        get = damp_get(precip=0.0)
+        build(gfs_get=FakeGfs(visibility=700.0), cache=cache, get=get)
+        later = NOW + 6 * 3600
+        out = build(gfs_get=FakeGfs(down=True), cache=cache, now=later, force=True,
+                    get=damp_get(later, precip=0.0))
+        p = feed_of(out)["places"][0]
+        self.assertEqual(reader.fog(p, 4), 4)
+        # 前の周期が届かない先の枠は 0(古い値を伸ばさない)
+        self.assertEqual(p["gs"][-1], "0")
+
+    def test_past_carries_the_published_values(self):
+        cache = {}
+        first = build(gfs_get=FakeGfs(visibility=300.0), cache=cache,
+                      get=lambda u, h: ok_get(u, h, symbol="rainandthunder", cloud=70.0, precip=4.0))
+        out = build(previous=raw_of(first), now=NOW + 3600, force=True,
+                    get=damp_get(NOW + 3600, symbol="clearsky_day", cloud=0.0, precip=0.0))
+        p = feed_of(out)["places"][0]
+        self.assertEqual((reader.sky(p, 2), reader.sky(p, 3), reader.sky(p, 4)), ((7, 1, 1), (0, 0, 0), (0, 0, 0)))
+        self.assertEqual((p["pw"][2], p["pp"]), (cv.THUNDER, [0, 0, 4, 0]))
+        self.assertIsNone(reader.sky(p, 0))
+
+    def test_previous_without_sky(self):
+        """今公開している形(xs も gs も無い)から引き継ぐ。過ぎた枠は値なし、霧の天候は段 4。"""
+        old = bf.parse_location(record(symbol="fog", precip=0.0), PLACES[0], NOW)
+        bf.add_past(old, None)
+        del old["xs"], old["gs"]
+        bf.check_entry(old)
+        new = bf.parse_location(record(now=NOW + 3600), PLACES[0], NOW + 3600)
+        bf.add_past(new, old)
+        bf.check_entry(new)
+        self.assertEqual(new["xs"][:3], "!!!")
+        self.assertIsNone(reader.sky(new, 2))
+        self.assertEqual((reader.fog(new, 2), reader.fog(new, 3)), (4, 0))
+
+    def test_broken_previous_sky_is_dropped_not_the_place(self):
+        e = bf.parse_location(record(symbol="fog", precip=0.0), PLACES[0], NOW)
+        bf.add_past(e, None)
+        for key, bad in (("xs", 5), ("xs", "#" * 28), ("xs", '"' * 29), ("xs", "\\" * 29),
+                         ("gs", "9" * 29), ("gs", "0" * 21), ("gs", ["0"] * 29)):
+            broken = dict(e, **{key: bad})
+            with self.assertRaises(bf.Invalid):
+                bf.check_entry(broken)
+            bf.drop_bad_extras(broken, lambda m: None)
+            self.assertNotIn(key, broken)
+            self.assertIn("gs" if key == "xs" else "xs", broken)
+            bf.check_entry(broken)
+        # 予報の続きがこわれて捨てた時は、長さの合わない xs・gs も捨てる
+        broken = dict(e, fw2=[1] * 3)
+        bf.drop_bad_extras(broken, lambda m: None)
+        self.assertFalse({"fw2", "xs", "gs"} & broken.keys())
+        bf.check_entry(broken)
+
+    def test_rain_amount_in_the_further_hours(self):
+        r = record()
+        r["hours"][18 + 1][metno.SYMBOL], r["hours"][18 + 1][metno.PRECIP] = "heavyrain", 12.0
+        e = bf.parse_location(r, PLACES[0], NOW)
+        self.assertEqual(e["fp2"], [0, 0, 12, 0, 0, 0, 0, 0])
 
 
 if __name__ == "__main__":

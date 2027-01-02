@@ -1,10 +1,11 @@
-"""地上と上空の風を NOAA の GFS(米国政府の公有)から取る。
+"""地上と上空の風、地表の視程を NOAA の GFS(米国政府の公有)から取る。
 
 AWS の公開の置き場(NOAA Open Data Dissemination)にある GRIB2 から、.idx を見て
 要る項目の所だけを範囲指定で取る。
 - 上空: 1度格子の 850hPa(約1.5km)と 400hPa(約7km)の U・V
 - 地上: 0.25度格子の 10m の U・V。海の点は風が強く出るので、まわりの4点のうち陸の点だけで寄せる
   (アメダスと METAR の実測に一番近かった)
+- 視程: 0.25度格子の地表の VIS(m)。まわりの4点を対数で寄せ、時刻の間も対数で直線にする
 GRIB2 の展開は標準ライブラリだけで行う(格子 3.0、値の詰め方 5.0・5.2・5.3)。
 
 1つの周期(6時間ごと)の値は変わらないので、地点の値を置き場(cache)に持ち、
@@ -35,9 +36,12 @@ SURFACE_AHEAD_SEC = 24 * 3600  # 地上の風は「今」と予報の枠(f0 の2
 SURFACE_DEADLINE_SEC = 90      # 空の置き場から 24時間先まで取って、実測 約35秒
 SURFACE_WANTED = (("UGRD", "10 m above ground"), ("VGRD", "10 m above ground"))
 LAND_WANTED = ("LAND", "surface")
+VISIBILITY_WANTED = ("VIS", "surface")
+MAX_VISIBILITY_M = 100_000     # 模型の最大は約24km。これを超える値は、こわれていると見る
+VISIBILITY_DEADLINE_SEC = 90
 # (分野, 分類, 項目, 面の種類) → 名前
 NAMES = {(0, 2, 2, 100): "UGRD", (0, 2, 3, 100): "VGRD", (0, 2, 2, 103): "UGRD", (0, 2, 3, 103): "VGRD",
-         (2, 0, 0, 1): "LAND"}
+         (2, 0, 0, 1): "LAND", (0, 19, 0, 1): "VIS"}
 DEADLINE_SEC = 90
 TIMEOUT_SEC = 20
 MAX_IDX_BYTES = 200_000
@@ -293,12 +297,27 @@ def fetch_surface_step(cycle, hour, places, cache, get):
                                for name, _ in SURFACE_WANTED]) for p in places}
 
 
+def fetch_visibility_step(cycle, hour, places, get):
+    """地表の視程の1つの時刻ぶん。id → [視程 m の自然対数]。時刻の間をそのまま直線で寄せられる形。"""
+    fields = _fields(file_url(cycle, hour, "0p25"), [VISIBILITY_WANTED], SURFACE_GRID, cycle, hour, get)
+    values = fields.get(("VIS", 0))
+    if values is None:
+        raise Invalid("要る項目がそろいません")
+    result = {}
+    for p in places:
+        points = corners(p["lat"], p["lon"], SURFACE_GRID)
+        if not all(math.isfinite(values[i]) and 0 <= values[i] <= MAX_VISIBILITY_M for i, _ in points):
+            raise Invalid("視程の値が範囲外です")
+        result[p["id"]] = [round(sum(math.log(max(values[i], 1.0)) * w for i, w in points), 3)]
+    return result
+
+
 def _signature(places):
     return [[p["id"], p["lat"], p["lon"]] for p in places]
 
 
 class Upper:
-    """取れた風。times は時刻 → {id: 東と北の成分の並び}(上空は4つ、地上は2つ)。"""
+    """取れた値。times は時刻 → {id: 数の並び}(上空の風は4つ、地上の風は2つ、視程は対数が1つ)。"""
 
     def __init__(self, cycle, times):
         self.cycle = cycle
@@ -377,6 +396,14 @@ def load(places, cache, now, get=http_get, log=print, clock=time.monotonic):
     return _latest(places, cache, "gfs", _times(now - PAST_SEC, now + AHEAD_SEC),
                    lambda cycle, hour: fetch_step(cycle, hour, places, get),
                    now, MIN_AHEAD_SEC, DEADLINE_SEC, log, clock)
+
+
+def load_visibility(places, cache, now, get=http_get, log=print, clock=time.monotonic):
+    """地表の視程。風とは別の置き場なので、こちらが取れなくても風は作れる(逆も同じ)。"""
+    now = int(now)
+    return _latest(places, cache, "gfsvis", _times(now, now + SURFACE_AHEAD_SEC),
+                   lambda cycle, hour: fetch_visibility_step(cycle, hour, places, get),
+                   now, 0, VISIBILITY_DEADLINE_SEC, lambda m: log("視程: " + m), clock)
 
 
 def load_surface(places, cache, now, get=http_get, log=print, clock=time.monotonic):

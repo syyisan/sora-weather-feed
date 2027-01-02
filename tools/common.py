@@ -9,7 +9,7 @@ USER_AGENT = "sora-weather-feed/2.0 github.com/syyisan/sora-weather-feed"
 
 # ワールドは src を画面に出す(160字まで、最初の1文は90字まで、英数字と記号だけ)。
 SOURCE_TEXT = ("Data from MET Norway (CC BY 4.0). Modified: converted to 9 weather types. "
-               "License: creativecommons.org/licenses/by/4.0. Winds: NOAA GFS and MET Norway.")
+               "License: creativecommons.org/licenses/by/4.0. Wind, fog: NOAA GFS and MET Norway.")
 SOURCE_URL = "https://api.met.no/"
 WIND_SOURCE_TEXT = ("Upper winds: NOAA GFS (public domain); fallback from MET Norway data (CC BY 4.0). "
                     "Modified: accumulated for cloud motion.")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""各地点の天気(MET Norway)と風(NOAA GFS)を取り、配信用の weather.json と wind.json を作る。
+"""各地点の天気(MET Norway)と風・視程(NOAA GFS)を取り、配信用の weather.json と wind.json を作る。
 
 標準ライブラリだけで動く。取れなかった地点は前に配った値を残し、
 配れる物が足りない時は何も書かない(前の配信がそのまま残る)。
@@ -54,7 +54,17 @@ MAX_AGE_SEC = 6 * 3600       # これより古い地点の値は使わない。
 ALERT_AGE_SEC = 3 * 3600     # 全部失敗した時、前の配信がこれより古ければ異常終了する。
 UPSTREAM_MAX_SKEW_SEC = 3 * 3600
 MIN_USABLE_RATIO = 0.6       # 使える地点がこの割合より少なければ配らない。
-MAX_FEED_BYTES = 300_000     # 360地点で約130KB(雨や雪が多いと増える)。超えたら作りを見直す
+MAX_FEED_BYTES = 340_000     # 362地点で約210KB(雨や雪が多いと増える)。超えたら作りを見直す
+# xs は1時間1字で、雲量(0〜10)と、降る物の種類(0〜3)と、雷の有無。gs は同じ並びの霧の段(0〜8)。
+# 並びは 過ぎた4時間(pw と同じ枠)、今、fw、fw2。
+SKY_NOW = PAST_HOURS
+NO_SKY = "!"                 # xs の「値が無い」枠。読む側は pw・w・fw から作る
+NO_FOG = "0"
+# 霧の段の境目(視程 m)。これより短いものの数が段になる: 10km 以上は 0、1km 未満は 4 以上、50m 未満は 8。
+FOG_LIMITS_M = (10000, 5000, 2000, 1000, 500, 200, 100, 50)
+FOG_LEVEL_OF_SYMBOL = 4      # MET の記号が霧の時は、少なくともこの段(1km 未満)
+FOG_DRY_MM_H = 0.1           # これ以上の雨や雪がある時の視程の落ちは、霧にしない
+FOG_HUMIDITY = 90            # 記号が霧でない時は、湿度がこれ以上の時だけ霧にする
 MAX_PREVIOUS_BYTES = 1_000_000
 # 地磁気の Kp 指数(実測と3日先までの予報)。NOAA SWPC の物は米国政府の公有。
 KP_URL = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json"
@@ -112,6 +122,38 @@ def wind_code(speed, wind_from):
     return step * WIND_DIRECTIONS + _round_half_up(wind_from * WIND_DIRECTIONS / 360) % WIND_DIRECTIONS
 
 
+# ---- 空の値(雲量・降る物・雷・霧) ----
+
+def sky_char(cloud_percent, fall, thunder):
+    """xs の1字。値 = 雲量(10分量) + 11 ×(種類 + 4 × 雷)を 35 に足す。JSON で逃がす \\ は飛ばす。"""
+    tenths = _round_half_up(min(max(cloud_percent, 0), 100) / 10)
+    code = 35 + tenths + 11 * (fall + 4 * int(thunder))
+    return chr(code if code < ord("\\") else code + 1)
+
+
+SKY_CHARS = frozenset(sky_char(c * 10, f, t) for c in range(11) for f in range(4) for t in (0, 1)) | {NO_SKY}
+FOG_CHARS = frozenset("012345678")
+
+
+def fog_level(fog_symbol, precipitation, humidity, visibility):
+    """霧の段 0〜8。visibility(m)と humidity は、無ければ None。"""
+    band = 0 if visibility is None else sum(visibility < limit for limit in FOG_LIMITS_M)
+    if fog_symbol:
+        return max(band, FOG_LEVEL_OF_SYMBOL)
+    if precipitation < FOG_DRY_MM_H and humidity is not None and humidity >= FOG_HUMIDITY:
+        return band
+    return 0
+
+
+def sky_slot(symbol, precipitation, cloud, humidity, visibility):
+    """1つの時刻の (xs の字, gs の字)。知らない記号は値なし。"""
+    weather = convert.classify(symbol, precipitation)
+    if weather == convert.UNKNOWN:
+        return NO_SKY, NO_FOG
+    fog = fog_level(weather == convert.FOG, precipitation, humidity, visibility)
+    return sky_char(cloud, *convert.precipitation(symbol)), str(fog)
+
+
 # ---- 値の確かめ ----
 
 def check_item(record, place):
@@ -125,7 +167,7 @@ def check_item(record, place):
         raise Invalid(label + ": 別の場所の応答です")
 
 
-def parse_location(record, place, now, upper=None, surface=None):
+def parse_location(record, place, now, upper=None, surface=None, sight=None):
     """MET の1地点の記録(metno.extract)を、天気の配信の1地点にする。使えなければ Invalid。"""
     label = place["id"]
     check_item(record, place)
@@ -160,6 +202,20 @@ def parse_location(record, place, now, upper=None, surface=None):
     turn = (after[metno.FROM] - here[metno.FROM] + 180) % 360 - 180  # 近い方へ回す
     wind_speed, wind_from = surface_wind(between(metno.SPEED), here[metno.FROM] + turn * f,
                                          surface.at(label, t) if surface else None)
+    humidity = record.get("rh")
+    if not isinstance(humidity, list) or len(humidity) != len(hours):
+        humidity = None
+
+    def visibility(at):
+        value = sight.at(label, at) if sight else None
+        return None if value is None else math.exp(value[0])
+
+    sky = [sky_slot(here[metno.SYMBOL], here[metno.PRECIP], between(metno.CLOUD),
+                    humidity[i] + (humidity[i + 1] - humidity[i]) * f if humidity else None, visibility(t))]
+    for n, row in enumerate(ahead, 1):
+        sky.append(sky_slot(row[metno.SYMBOL], row[metno.PRECIP], row[metno.CLOUD],
+                            humidity[i + n] if humidity else None, visibility(row[metno.T])))
+
     entry = {
         "id": place["id"],
         "la": _short(place["lat"], 2),
@@ -176,10 +232,15 @@ def parse_location(record, place, now, upper=None, surface=None):
         "fc": temps[:FORECAST_SLOTS],
         "fp": rains[:FORECAST_SLOTS],
         "fwind": winds,  # fw に fw2 を続けた物と同じ並び・同じ数
+        "xs": NO_SKY * PAST_HOURS + "".join(x for x, _ in sky),  # 過ぎた枠は add_past が入れる
     }
+    fog = NO_FOG * PAST_HOURS + "".join(g for _, g in sky)
+    if fog.strip(NO_FOG):  # 霧がどこにも無い地点は出さない
+        entry["gs"] = fog
     if len(codes) > FORECAST_SLOTS:
         entry["fw2"], entry["fc2"] = codes[FORECAST_SLOTS:], temps[FORECAST_SLOTS:]
-        if convert.SNOW in entry["fw2"]:  # 降水の量は、雪と大雪を分けるためだけに要る
+        # 雪と大雪を分ける時と、降る量がある時に要る(無い欄は 0 と読む)
+        if convert.SNOW in entry["fw2"] or any(rains[FORECAST_SLOTS:]):
             entry["fp2"] = rains[FORECAST_SLOTS:]
     add_humidity(entry, record, i, f)
     uv = upper.at(label, t) if upper else None
@@ -336,6 +397,8 @@ def check_entry(e):
     check_humidity(e)
     check_forecast_wind(e)
     check_past_wind(e)
+    check_clouds(e)
+    check_fog(e)
 
 
 def _list(e, key, count):
@@ -359,7 +422,7 @@ def check_more(e):
 
 
 def check_past(e):
-    """過ぎた時の値。pw が 0 の枠は「無し」で、pc は null。pp は雪の枠がある時だけ。"""
+    """過ぎた時の値。pw が 0 の枠は「無し」で、pc は null。pp は雪の枠か、降った枠がある時だけ。"""
     if not {"pw", "pc", "pp"} & e.keys():
         return
     pw = _list(e, "pw", PAST_HOURS)
@@ -403,6 +466,24 @@ def check_past_wind(e):
             _integer(a, 0, MAX_WIND_CODE, e["id"] + " pwind")
 
 
+def _check_slots(e, key, allowed):
+    """xs・gs: 過ぎた4 + 今 + fw(+ fw2)の数の字。"""
+    if key not in e:
+        return
+    v = e[key]
+    count = SKY_NOW + 1 + FORECAST_SLOTS + (MORE_SLOTS if "fw2" in e else 0)
+    if not isinstance(v, str) or len(v) != count or not allowed.issuperset(v):
+        raise Invalid("%s: %s の形が違います" % (e["id"], key))
+
+
+def check_clouds(e):
+    _check_slots(e, "xs", SKY_CHARS)
+
+
+def check_fog(e):
+    _check_slots(e, "gs", FOG_CHARS)
+
+
 def add_past(entry, old):
     """entry(今回の値)に、過ぎた時の「今」の値を足す。
 
@@ -410,38 +491,53 @@ def add_past(entry, old):
     枠は entry の t を含む時までの4つ(UTC の時)。配れなかった時の枠は「無し」。
     """
     hour = entry["t"] // 3600
-    seen = {}  # UTC の時 → (天候, 気温, 降水)
+    seen = {}  # UTC の時 → (天候, 気温, 降水, xs の字, gs の字)
     winds = {}  # UTC の時 → 風(wind_code)。pwind が無い配信から引き継ぐ時は、天候だけがある時もある
     if old and old["la"] == entry["la"] and old["lo"] == entry["lo"] and old["t"] <= entry["t"]:
         then = old["t"] // 3600
+
+        def sky(i, weather):
+            """前の配信の i 番目の枠。xs が無い配信(足す前の形)の枠は値なし。gs が無い霧は段 4。"""
+            fog = old["gs"][i] if "gs" in old else str(FOG_LEVEL_OF_SYMBOL) if weather == convert.FOG else NO_FOG
+            return old["xs"][i] if "xs" in old else NO_SKY, fog
+
         if "pw" in old:
             for i, w in enumerate(old["pw"]):
                 if w != convert.UNKNOWN:
-                    seen[then - (PAST_HOURS - 1) + i] = (w, old["pc"][i], old["pp"][i] if "pp" in old else 0)
-        seen.setdefault(then, (old["w"], _round_half_up(old["tc"]), old["p"]))
+                    seen[then - (PAST_HOURS - 1) + i] = (
+                        w, old["pc"][i], old["pp"][i] if "pp" in old else 0) + sky(i, w)
+        seen.setdefault(then, (old["w"], _round_half_up(old["tc"]), old["p"]) + sky(SKY_NOW, old["w"]))
         if "pwind" in old:
             for i, v in enumerate(old["pwind"]):
                 if v is not None:
                     winds[then - (PAST_HOURS - 1) + i] = v
         winds.setdefault(then, wind_code(old["ws"], old["wd"]))
-    seen.setdefault(hour, (entry["w"], _round_half_up(entry["tc"]), entry["p"]))
+    xs, gs = entry["xs"], entry.get("gs", NO_FOG * len(entry["xs"]))
+    seen.setdefault(hour, (entry["w"], _round_half_up(entry["tc"]), entry["p"], xs[SKY_NOW], gs[SKY_NOW]))
     winds.setdefault(hour, wind_code(entry["ws"], entry["wd"]))
     past_hours = range(hour - PAST_HOURS + 1, hour + 1)
-    rows = [seen.get(h, (convert.UNKNOWN, None, 0)) for h in past_hours]
+    rows = [seen.get(h, (convert.UNKNOWN, None, 0, NO_SKY, NO_FOG)) for h in past_hours]
     entry["pwind"] = [winds.get(h) for h in past_hours]
     entry["pw"] = [r[0] for r in rows]
     entry["pc"] = [r[1] for r in rows]
-    if convert.SNOW in entry["pw"]:
-        entry["pp"] = [r[2] if r[0] == convert.SNOW else 0 for r in rows]
+    if convert.SNOW in entry["pw"] or any(r[2] for r in rows):
+        entry["pp"] = [r[2] for r in rows]
+    entry["xs"] = "".join(r[3] for r in rows) + xs[PAST_HOURS:]
+    fog = "".join(r[4] for r in rows) + gs[PAST_HOURS:]
+    if fog.strip(NO_FOG):
+        entry["gs"] = fog
+    else:
+        entry.pop("gs", None)
 
 
 def drop_bad_extras(e, log):
-    """前の配信の、予報の続き・過ぎた値・湿度・風がこわれていれば、その欄だけを捨てる。"""
+    """前の配信の、予報の続き・過ぎた値・湿度・風・空の値がこわれていれば、その欄だけを捨てる。"""
     if not isinstance(e, dict) or not isinstance(e.get("id"), str):
         return
     for check, keys in ((check_more, ("fw2", "fc2", "fp2")), (check_past, ("pw", "pc", "pp")),
                         (check_humidity, ("rh", "rh3")),
-                        (check_forecast_wind, ("fwind",)), (check_past_wind, ("pwind",))):
+                        (check_forecast_wind, ("fwind",)), (check_past_wind, ("pwind",)),
+                        (check_clouds, ("xs",)), (check_fog, ("gs",))):
         try:
             check(e)
         except Invalid as err:
@@ -622,13 +718,14 @@ def build(places, weather=ABSENT, wind_published=ABSENT, wind_state=ABSENT, now_
     records, met = metno.fetch_all(places, cache, get, sleep, now_fn, log, jitter=jitter)
     upper = gfs.load(places, cache, now_fn(), gfs_get, log)
     surface = gfs.load_surface(places, cache, now_fn(), gfs_get, log)
+    sight = gfs.load_visibility(places, cache, now_fn(), gfs_get, log)
     now = now_fn()
     out.alert = met.alert
     cycle = lambda g: time.strftime("%d日%H時の周期", time.gmtime(g.cycle)) if g else "なし"
-    out.note = "MET 問い合わせ %d(304 %d、置き場 %d、失敗 %d)、GFS 上空 %s、地上 %s" % (
-        met.requests, met.not_modified, met.cached, met.failed, cycle(upper), cycle(surface))
+    out.note = "MET 問い合わせ %d(304 %d、置き場 %d、失敗 %d)、GFS 上空 %s、地上 %s、視程 %s" % (
+        met.requests, met.not_modified, met.cached, met.failed, cycle(upper), cycle(surface), cycle(sight))
 
-    fresh = parse_each(places, records, lambda item, place: parse_location(item, place, now, upper, surface), log)
+    fresh = parse_each(places, records, lambda item, place: parse_location(item, place, now, upper, surface, sight), log)
     for pid, entry in fresh.items():
         add_past(entry, previous["places"].get(pid) if previous else None)
     entries, out.carried, out.missing = merge(places, fresh, previous, now)
@@ -677,7 +774,9 @@ INDEX_HTML = """<!doctype html>
 <p><a href="weather.json">weather.json</a> <a href="wind.json">wind.json</a></p>
 <p><a href="https://api.met.no/">Data from MET Norway</a>
 (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>). Winds: NOAA GFS (public domain) and MET Norway.
-Modified: converted to 9 weather types; winds accumulated for cloud motion.</p>
+Visibility: NOAA GFS.
+Modified: converted to 9 weather types; cloud cover, precipitation type and thunder packed per hour;
+fog levels derived from visibility, humidity and precipitation; winds accumulated for cloud motion.</p>
 <p>Geomagnetic Kp and aurora forecast (OVATION): NOAA Space Weather Prediction Center (public domain).
 Modified: the aurora map is reduced to a band shape in 24 magnetic longitudes per hemisphere.</p>
 """
