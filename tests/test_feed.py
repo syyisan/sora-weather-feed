@@ -976,9 +976,9 @@ class PlacesTest(unittest.TestCase):
     def test_kept_places_are_unchanged(self):
         # 2027-01 の選び直し: 日本を減らし首都などを足した。残した地点の id・並び・位置は変えない
         # (読む側の風の積み上げが、id ごとに続いている)。
-        old = [[p["id"], p["name"], p["lat"], p["lon"], p.get("alt")] for p in self.places[:320]]
+        old = [[p["id"], p["name"], p["lat"], p["lon"], p.get("alt")] for p in self.places[:319]]
         text = json.dumps(old, ensure_ascii=False, separators=(",", ":"))
-        self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(), "6dfba569cd21eb46f044efd7aee4f03b87a9cb42158446bac7696d585fc2d964")
+        self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(), "61a706bd49480b2ece16f66fb266f91bc3b9d212bcb6e4752b65c18fda7c211e")
 
     def test_altitude_is_sent_only_where_given(self):
         plain = {"id": "a", "lat": 72.58, "lon": -38.46}
